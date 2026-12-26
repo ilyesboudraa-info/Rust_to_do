@@ -1,4 +1,4 @@
-# Rust-To-Do
+# Rust-To-Do 1.0
 
 A clean Pomodoro timer and task manager desktop app written in **pure Rust** (no Electron, no web view), visually inspired by [Focus To Do](https://focustodo.cn).
 
