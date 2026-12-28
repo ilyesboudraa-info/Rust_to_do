@@ -7,6 +7,7 @@ use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::sound::{Alarm, Calm};
+use crate::theme::FullscreenStyle;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Mode {
@@ -44,7 +45,16 @@ pub struct Settings {
     pub volume: u8,
     /// Loop the calm sound automatically while a focus session runs.
     pub calm_autoplay: bool,
+    /// Focus sessions count up from 00:00 with no automatic end until the
+    /// user stops them (breaks always count down). Used by the fullscreen
+    /// display's "Count up" option too.
+    pub count_up_focus: bool,
     pub dark: bool,
+    /// Style of the fullscreen timer display (a [`FullscreenStyle::id`]).
+    pub fullscreen_style: String,
+    /// Hide the fullscreen controls while a session is active (running or
+    /// paused); moving the mouse brings them back. On by default.
+    pub fullscreen_autohide: bool,
 }
 
 impl Default for Settings {
@@ -62,16 +72,24 @@ impl Default for Settings {
             calm_sound: Calm::default().id().to_owned(),
             volume: 70,
             calm_autoplay: false,
+            count_up_focus: false,
             dark: false,
+            fullscreen_style: FullscreenStyle::Classic.id().to_owned(),
+            fullscreen_autohide: true,
         }
     }
 }
 
+/// Longest countdown offered for each mode, in minutes.
+pub const FOCUS_MIN_MAX: u32 = 180;
+pub const SHORT_MIN_MAX: u32 = 30;
+pub const LONG_MIN_MAX: u32 = 60;
+
 impl Settings {
     pub fn sanitize(&mut self) {
-        self.focus_min = self.focus_min.clamp(1, 120);
-        self.short_min = self.short_min.clamp(1, 30);
-        self.long_min = self.long_min.clamp(1, 60);
+        self.focus_min = self.focus_min.clamp(1, FOCUS_MIN_MAX);
+        self.short_min = self.short_min.clamp(1, SHORT_MIN_MAX);
+        self.long_min = self.long_min.clamp(1, LONG_MIN_MAX);
         self.long_every = self.long_every.clamp(2, 8);
         self.daily_goal = self.daily_goal.clamp(1, 16);
         // Only an empty id is repaired here: any other value may name a
@@ -83,6 +101,13 @@ impl Settings {
             self.calm_sound = Calm::default().id().to_owned();
         }
         self.volume = self.volume.min(100);
+        // Unknown or empty fullscreen styles fall back to Classic.
+        self.fullscreen_style = self.fullscreen_style().id().to_owned();
+    }
+
+    /// Selected fullscreen display style (falls back to Classic).
+    pub fn fullscreen_style(&self) -> FullscreenStyle {
+        FullscreenStyle::from_id(&self.fullscreen_style).unwrap_or_default()
     }
 
     /// Currently selected built-in ringtone (falls back to the default).
@@ -110,8 +135,21 @@ impl Settings {
         }
     }
 
+    pub fn mode_minutes_mut(&mut self, mode: Mode) -> &mut u32 {
+        match mode {
+            Mode::Focus => &mut self.focus_min,
+            Mode::ShortBreak => &mut self.short_min,
+            Mode::LongBreak => &mut self.long_min,
+        }
+    }
+
     pub fn duration_secs(&self, mode: Mode) -> f64 {
         self.mode_minutes(mode) as f64 * 60.0
+    }
+
+    /// Count-up (open-ended, stopped manually) applies to Focus sessions.
+    pub fn count_up_for(&self, mode: Mode) -> bool {
+        mode == Mode::Focus && self.count_up_focus
     }
 }
 
@@ -316,6 +354,24 @@ mod tests {
         assert_eq!(s.calm(), Calm::Rain);
         assert_eq!(s.volume, 70);
         assert!(!s.calm_autoplay);
+        assert!(!s.count_up_focus);
+    }
+
+    #[test]
+    fn sanitize_clamps_durations_and_count_up_mode() {
+        let mut s = Settings::default();
+        s.focus_min = 999;
+        s.short_min = 0;
+        s.long_min = 90;
+        s.count_up_focus = true;
+        s.sanitize();
+        assert_eq!(s.focus_min, FOCUS_MIN_MAX);
+        assert_eq!(s.short_min, 1);
+        assert_eq!(s.long_min, LONG_MIN_MAX);
+        assert!(s.count_up_for(Mode::Focus));
+        assert!(!s.count_up_for(Mode::ShortBreak));
+        assert!(!s.count_up_for(Mode::LongBreak));
+        assert_eq!(s.duration_secs(Mode::Focus), FOCUS_MIN_MAX as f64 * 60.0);
     }
 
     #[test]
@@ -365,5 +421,59 @@ mod tests {
         assert_eq!(back.settings.calm(), Calm::Ocean);
         assert_eq!(back.settings.volume, 42);
         assert!(back.settings.calm_autoplay);
+    }
+
+    #[test]
+    fn official_focus_todo_sound_ids_resolve_and_persist() {
+        let mut s = Settings::default();
+        s.alarm_sound = "alm_timer".to_owned();
+        s.calm_sound = "bgm_rain".to_owned();
+        s.sanitize();
+        assert_eq!(s.alarm(), Alarm::FtTimer);
+        assert_eq!(s.calm(), Calm::FtRain);
+        assert_eq!(s.alarm_sound, "alm_timer");
+        assert_eq!(s.calm_sound, "bgm_rain");
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.alarm(), Alarm::FtTimer);
+        assert_eq!(back.calm(), Calm::FtRain);
+        assert!(Alarm::from_id("alm_fanfare").is_some_and(|a| a.name() == "Victory Trumpets"));
+        assert!(Calm::from_id("bgm_cofficeshop").is_some_and(|c| c.name() == "Cafe"));
+    }
+
+    #[test]
+    fn fullscreen_style_defaults_backfills_and_sanitises() {
+        // Old state.json files have no fullscreen_style: they load as Classic.
+        let old = r#"{"focus_min":30,"dark":true}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.focus_min, 30);
+        assert_eq!(s.fullscreen_style, "classic");
+        assert_eq!(s.fullscreen_style(), FullscreenStyle::Classic);
+        // Older states also get auto-hiding fullscreen controls (on by default).
+        assert!(s.fullscreen_autohide);
+        assert!(Settings::default().fullscreen_autohide);
+
+        // Valid styles persist through JSON; unknown or empty ids become classic.
+        for style in FullscreenStyle::ALL {
+            let mut s = Settings::default();
+            s.fullscreen_style = style.id().to_owned();
+            s.sanitize();
+            assert_eq!(s.fullscreen_style(), style);
+            let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(back.fullscreen_style(), style);
+        }
+        let mut s = Settings::default();
+        s.fullscreen_style = "neon".to_owned();
+        s.sanitize();
+        assert_eq!(s.fullscreen_style, "classic");
+        s.fullscreen_style = "  ".to_owned();
+        s.sanitize();
+        assert_eq!(s.fullscreen_style(), FullscreenStyle::Classic);
+
+        // Turning the auto-hide setting off survives a JSON round trip.
+        let mut s = Settings::default();
+        s.fullscreen_autohide = false;
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(!back.fullscreen_autohide);
     }
 }

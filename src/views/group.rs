@@ -3,17 +3,21 @@
 
 use std::collections::HashSet;
 use std::hash::Hash;
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Painter, Rect, RichText,
-    Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, Key, Margin, Modifiers,
+    Painter, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 
 use super::{HEADER_H, card, header, icon_text_centered, id, measure, truncate};
 use crate::app::FocusTodoApp;
-use crate::focus_api::{GroupInfo, GroupUser};
-use crate::group::{member_today_week, Notice, NoticeKind, MAX_GROUPS};
+use crate::focus_api::{ChatMessage, GroupInfo, GroupUser};
+use crate::group::{
+    chat_threads, chat_time_label, member_today_week, Notice, NoticeKind, CHAT_MAX_CHARS,
+    CHAT_THREAD_LIMIT, MAX_GROUPS,
+};
 use crate::icons::{self, Icon};
 use crate::model::{self, Mode};
 use crate::theme::{self, Palette};
@@ -1483,6 +1487,7 @@ fn detail(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent: Color32) {
 
     group_header(app, ui, pal, accent, &group_id);
     leaderboard(app, ui, pal, accent, &group_id, &acc.uid);
+    chat_card(app, ui, pal, accent, &group_id, &acc.uid);
 }
 
 fn group_header(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent: Color32, group_id: &str) {
@@ -1908,5 +1913,622 @@ fn leaderboard(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent: Color
 
     if retry {
         app.group_refresh();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discussion (group chat)
+// ---------------------------------------------------------------------------
+
+/// Width of the avatar column on the left of a top-level message.
+const CHAT_AV_COL: f32 = 42.0;
+const CHAT_BUBBLE_PAD_X: f32 = 12.0;
+const CHAT_BUBBLE_PAD_TOP: f32 = 8.0;
+const CHAT_BUBBLE_HEAD: f32 = 17.0;
+const CHAT_BUBBLE_REPLY: f32 = 16.0;
+const CHAT_BUBBLE_PAD_BOTTOM: f32 = 9.0;
+/// Replies are indented under their thread root.
+const CHAT_REPLY_INDENT: f32 = 26.0;
+const CHAT_THREAD_GAP: f32 = 10.0;
+const CHAT_REPLY_GAP: f32 = 6.0;
+const CHAT_INPUT_H: f32 = 68.0;
+
+/// One chat bubble measured ahead of painting so the card height is exact.
+struct BubbleLayout {
+    msg: ChatMessage,
+    is_reply: bool,
+    /// Left edge and width relative to the card's inner column.
+    x: f32,
+    w: f32,
+    h: f32,
+    content: Arc<Galley>,
+}
+
+/// Replaces tabs and stray control characters by spaces (newlines are kept so
+/// multi-line messages display as written).
+fn chat_display_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == '\n' || !c.is_control() { c } else { ' ' })
+        .collect()
+}
+
+fn bubble_layout(p: &Painter, msg: &ChatMessage, is_reply: bool, inner_w: f32, pal: &Palette) -> BubbleLayout {
+    let x = if is_reply {
+        CHAT_AV_COL + CHAT_REPLY_INDENT
+    } else {
+        CHAT_AV_COL
+    };
+    let w = (inner_w - x).max(120.0);
+    let text_w = (w - CHAT_BUBBLE_PAD_X * 2.0).max(60.0);
+    let galley = p.layout(
+        chat_display_text(&msg.content),
+        theme::font_regular(13.5),
+        pal.text,
+        text_w,
+    );
+    let tag = if is_reply && msg.reply_author().is_some() {
+        CHAT_BUBBLE_REPLY
+    } else {
+        0.0
+    };
+    let h = CHAT_BUBBLE_PAD_TOP + CHAT_BUBBLE_HEAD + tag + 2.0 + galley.size().y + CHAT_BUBBLE_PAD_BOTTOM;
+    BubbleLayout {
+        msg: msg.clone(),
+        is_reply,
+        x,
+        w,
+        h,
+        content: galley,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bubble(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Painter,
+    left: f32,
+    top: f32,
+    b: &BubbleLayout,
+    pal: &Palette,
+    accent: Color32,
+    my_uid: &str,
+    sending: bool,
+    reply_to: Option<&ChatMessage>,
+    picked: &mut Option<ChatMessage>,
+) {
+    let msg = &b.msg;
+    let mine = !msg.user_id.is_empty() && msg.user_id == my_uid;
+    let author = msg.author();
+    let bx = left + b.x;
+    let rect = Rect::from_min_size(pos2(bx, top), vec2(b.w, b.h));
+    let clickable = !mine && !sending;
+    let resp = ui.interact(
+        rect,
+        id(("chat_msg", msg.id.as_str())),
+        if clickable { Sense::click() } else { Sense::hover() },
+    );
+    let resp = if clickable {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("Reply to {author}"))
+    } else {
+        resp
+    };
+    let hov = ctx.animate_bool_with_time(resp.id.with("h"), clickable && resp.hovered(), 0.1);
+    let selected = reply_to.is_some_and(|r| r.id == msg.id);
+
+    if !b.is_reply {
+        let seed = if msg.user_id.trim().is_empty() {
+            author.as_str()
+        } else {
+            msg.user_id.as_str()
+        };
+        avatar(p, pos2(left + 15.0, top + 17.0), 14.0, &author, seed, false, pal);
+    }
+
+    // Bubble surface
+    let mut fill = if mine {
+        theme::mix(pal.card_alt, accent, if pal.dark { 0.17 } else { 0.10 })
+    } else {
+        theme::mix(pal.card_alt, pal.text, 0.05 * hov)
+    };
+    if selected {
+        fill = theme::mix(pal.card_alt, accent, if pal.dark { 0.24 } else { 0.16 });
+    }
+    p.rect_filled(rect, CornerRadius::same(14), fill);
+    let border = if selected {
+        accent
+    } else if mine {
+        theme::mix(pal.border, accent, 0.32 + 0.22 * hov)
+    } else {
+        theme::mix(pal.border, accent, 0.55 * hov)
+    };
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(if selected { 1.4 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+
+    // Header: name (+ YOU pill) on the left, time on the right. Hovering a
+    // member's message swaps the time for a "Reply" hint.
+    let hx = bx + CHAT_BUBBLE_PAD_X;
+    let hy = top + CHAT_BUBBLE_PAD_TOP + CHAT_BUBBLE_HEAD / 2.0;
+    let reply_hint = clickable && hov > 0.45;
+    let (right_text, right_font, right_color) = if reply_hint {
+        ("Reply".to_owned(), theme::font_semibold(11.5), accent)
+    } else {
+        (
+            chat_time_label(msg.creation_date, model::now_ms()),
+            theme::font_regular(11.0),
+            pal.text_muted,
+        )
+    };
+    let rw = measure(p, &right_text, right_font.clone());
+    if !right_text.is_empty() {
+        p.text(
+            pos2(bx + b.w - CHAT_BUBBLE_PAD_X, hy + 0.5),
+            Align2::RIGHT_CENTER,
+            &right_text,
+            right_font,
+            right_color,
+        );
+    }
+
+    let name_font = theme::font_semibold(12.5);
+    let you_w = if mine { 30.0 } else { 0.0 };
+    let name_room = (b.w - CHAT_BUBBLE_PAD_X * 2.0 - rw - 10.0 - if mine { you_w + 6.0 } else { 0.0 }).max(24.0);
+    let name = truncate(p, &author, name_font.clone(), name_room);
+    let nw = measure(p, &name, name_font.clone());
+    p.text(pos2(hx, hy), Align2::LEFT_CENTER, &name, name_font, pal.text);
+    if mine {
+        let pr = Rect::from_min_size(pos2(hx + nw + 6.0, hy - 8.0), vec2(you_w, 16.0));
+        p.rect_filled(pr, CornerRadius::same(8), accent);
+        p.text(
+            pr.center() + vec2(0.0, -0.5),
+            Align2::CENTER_CENTER,
+            "YOU",
+            theme::font_bold(9.0),
+            Color32::WHITE,
+        );
+    }
+
+    // "Replying to …" tag on answers, then the message itself.
+    let mut cy = top + CHAT_BUBBLE_PAD_TOP + CHAT_BUBBLE_HEAD;
+    if b.is_reply {
+        if let Some(target) = msg.reply_author() {
+            let tag_font = theme::font_medium(11.5);
+            let tag = truncate(p, &format!("↩ Replying to {target}"), tag_font.clone(), b.w - CHAT_BUBBLE_PAD_X * 2.0);
+            let tag_color = if pal.dark {
+                theme::mix(accent, pal.text, 0.20)
+            } else {
+                theme::mix(accent, pal.text_secondary, 0.35)
+            };
+            p.text(pos2(hx, cy + CHAT_BUBBLE_REPLY / 2.0), Align2::LEFT_CENTER, tag, tag_font, tag_color);
+            cy += CHAT_BUBBLE_REPLY;
+        }
+    }
+    cy += 2.0;
+    p.galley(pos2(hx, cy), b.content.clone(), pal.text);
+
+    if clickable && resp.clicked() {
+        *picked = Some(msg.clone());
+    }
+}
+
+fn chat_card(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent: Color32, group_id: &str, my_uid: &str) {
+    let ctx = ui.ctx().clone();
+    let p = ui.painter().clone();
+    let width = ui.available_width();
+    let inner_w = width - PAD * 2.0;
+
+    let ok = app.groups.chat.group_id.as_deref() == Some(group_id);
+    let messages: Vec<ChatMessage> = if ok { app.groups.chat.messages.clone() } else { Vec::new() };
+    let loaded = ok && app.groups.chat.loaded;
+    let loading = ok && app.groups.chat.loading;
+    let error: Option<String> = if ok { app.groups.chat.error.clone() } else { None };
+    let sending = ok && app.groups.chat.sending;
+    let send_error: Option<String> = if ok { app.groups.chat.send_error.clone() } else { None };
+    let reply_to: Option<ChatMessage> = if ok { app.groups.chat.reply_to.clone() } else { None };
+    let now_ms = model::now_ms();
+    let tree = chat_threads(&messages, now_ms, CHAT_THREAD_LIMIT);
+
+    // Measure everything up-front so the card height is exact.
+    let mut layouts: Vec<(BubbleLayout, Vec<BubbleLayout>)> = Vec::with_capacity(tree.threads.len());
+    for t in &tree.threads {
+        let root = bubble_layout(&p, &t.root, false, inner_w, pal);
+        let replies: Vec<BubbleLayout> = t
+            .replies
+            .iter()
+            .map(|r| bubble_layout(&p, r, true, inner_w, pal))
+            .collect();
+        layouts.push((root, replies));
+    }
+    let mut list_h = 0.0_f32;
+    for (i, (root, replies)) in layouts.iter().enumerate() {
+        if i > 0 {
+            list_h += CHAT_THREAD_GAP;
+        }
+        list_h += root.h;
+        for r in replies {
+            list_h += CHAT_REPLY_GAP + r.h;
+        }
+    }
+
+    let hidden_threads = tree.total_threads.saturating_sub(layouts.len());
+    let note_galley = if hidden_threads > 0 {
+        let text = format!(
+            "Showing the {} most recent threads ({hidden_threads} older {} not shown). Focus To-Do keeps about 14 days of discussion.",
+            layouts.len(),
+            if hidden_threads == 1 { "thread" } else { "threads" }
+        );
+        Some(p.layout(text, theme::font_regular(11.5), pal.text_muted, inner_w - 4.0))
+    } else {
+        None
+    };
+
+    let empty = layouts.is_empty();
+    let err_h = error.as_ref().map_or(0.0, |e| notice_h(&p, e, inner_w));
+    let stale_err = !empty && error.is_some();
+
+    let body_top = TOP + HEAD_H + 10.0;
+    let mut y = body_top;
+    if let Some(g) = &note_galley {
+        y += g.size().y + 8.0;
+    }
+    let list_top = y;
+    let list_block_h = if empty {
+        if error.is_some() {
+            err_h + 10.0 + 38.0
+        } else if !loaded {
+            52.0
+        } else {
+            64.0
+        }
+    } else {
+        list_h + if stale_err { err_h + 10.0 } else { 0.0 }
+    };
+    y = list_top + list_block_h + 14.0;
+
+    let reply_block_h = if reply_to.is_some() { 46.0 + 10.0 } else { 0.0 };
+    let send_err_h = send_error.as_ref().map_or(0.0, |e| notice_h(&p, e, inner_w) + 10.0);
+    let composer_top = y + reply_block_h + send_err_h;
+    let hint_gap = 7.0;
+    let hint_h = 16.0;
+    let h = composer_top + CHAT_INPUT_H + hint_gap + hint_h + 18.0;
+
+    let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+    card(&p, rect, pal, 22);
+    let left = rect.left() + PAD;
+    let top_abs = rect.top();
+
+    // ----- Heading -------------------------------------------------------------
+    section_head(&p, rect, pal, "Discussion", Icon::Chat, accent);
+    let title_w = measure(&p, "Discussion", theme::font_semibold(16.0));
+    let chip_text = if !loaded && layouts.is_empty() {
+        "Loading…".to_owned()
+    } else if tree.shown_messages == 0 {
+        "No messages".to_owned()
+    } else {
+        format!(
+            "{} message{}",
+            tree.shown_messages,
+            if tree.shown_messages == 1 { "" } else { "s" }
+        )
+    };
+    count_chip(&p, left + 38.0 + title_w + 10.0, top_abs + TOP + 15.0, &chip_text, pal);
+
+    let refresh_w = 108.0;
+    let refresh_rect = Rect::from_min_size(pos2(left + inner_w - refresh_w, top_abs + TOP + 1.0), vec2(refresh_w, 28.0));
+    let refresh = button(
+        ui,
+        refresh_rect,
+        "chat_refresh",
+        if loading { "Refreshing…" } else { "Refresh" },
+        Some(Icon::Reset),
+        Btn::Secondary,
+        !loading,
+        pal,
+        accent,
+    );
+
+    if let Some(g) = &note_galley {
+        p.galley(pos2(left, top_abs + body_top), g.clone(), pal.text_muted);
+    }
+
+    // ----- Messages / empty states ---------------------------------------------
+    let list_abs = top_abs + list_top;
+    let mut retry = false;
+    let mut picked: Option<ChatMessage> = None;
+    if empty {
+        if let Some(e) = &error {
+            paint_notice(
+                &p,
+                Rect::from_min_size(pos2(left, list_abs), vec2(inner_w, err_h)),
+                &Notice::error(e.clone()),
+                pal,
+            );
+            let r = Rect::from_min_size(pos2(left, list_abs + err_h + 10.0), vec2(124.0, 38.0));
+            if button(
+                ui,
+                r,
+                "chat_retry",
+                if loading { "Loading…" } else { "Try again" },
+                Some(Icon::Reset),
+                Btn::Primary,
+                !loading,
+                pal,
+                accent,
+            ) {
+                retry = true;
+            }
+        } else if !loaded {
+            p.text(
+                pos2(left, list_abs + 24.0),
+                Align2::LEFT_CENTER,
+                "Loading discussion…",
+                theme::font_regular(12.5),
+                pal.text_secondary,
+            );
+        } else {
+            p.text(
+                pos2(left, list_abs + 18.0),
+                Align2::LEFT_CENTER,
+                "No messages yet",
+                theme::font_semibold(14.0),
+                pal.text,
+            );
+            p.text(
+                pos2(left, list_abs + 40.0),
+                Align2::LEFT_CENTER,
+                "Start the conversation — say hello to your group.",
+                theme::font_regular(12.5),
+                pal.text_secondary,
+            );
+        }
+    } else {
+        let mut ty = list_abs;
+        if let Some(e) = &error {
+            paint_notice(
+                &p,
+                Rect::from_min_size(pos2(left, ty), vec2(inner_w, err_h)),
+                &Notice::error(e.clone()),
+                pal,
+            );
+            ty += err_h + 10.0;
+        }
+        for (root, replies) in &layouts {
+            let root_y = ty;
+            // Vertical line tying a thread's replies to its root.
+            if !replies.is_empty() {
+                let mut yy = root_y + root.h;
+                let mut last_center = yy;
+                for r in replies {
+                    yy += CHAT_REPLY_GAP;
+                    last_center = yy + r.h / 2.0;
+                    yy += r.h;
+                }
+                let line_x = left + CHAT_AV_COL + 9.0;
+                p.vline(
+                    line_x,
+                    ((root_y + root.h - 2.0).max(root_y))..=last_center.max(root_y + root.h),
+                    Stroke::new(1.5, pal.border),
+                );
+            }
+            paint_bubble(
+                &ctx,
+                ui,
+                &p,
+                left,
+                root_y,
+                root,
+                pal,
+                accent,
+                my_uid,
+                sending,
+                reply_to.as_ref(),
+                &mut picked,
+            );
+            let mut ry = root_y + root.h;
+            for r in replies {
+                ry += CHAT_REPLY_GAP;
+                paint_bubble(
+                    &ctx,
+                    ui,
+                    &p,
+                    left,
+                    ry,
+                    r,
+                    pal,
+                    accent,
+                    my_uid,
+                    sending,
+                    reply_to.as_ref(),
+                    &mut picked,
+                );
+                ry += r.h;
+            }
+            ty = ry + CHAT_THREAD_GAP;
+        }
+    }
+
+    // ----- Composer ------------------------------------------------------------
+    let mut cy = top_abs + composer_top;
+    let mut cancel_reply = false;
+    if let Some(target) = &reply_to {
+        let br = Rect::from_min_size(pos2(left, cy), vec2(inner_w, 46.0));
+        let bg = theme::mix(pal.card, accent, if pal.dark { 0.20 } else { 0.11 });
+        p.rect_filled(br, CornerRadius::same(12), bg);
+        p.rect_stroke(
+            br,
+            CornerRadius::same(12),
+            Stroke::new(1.0, theme::mix(pal.border, accent, 0.40)),
+            StrokeKind::Inside,
+        );
+        p.rect_filled(
+            Rect::from_min_size(pos2(br.left(), br.top() + 9.0), vec2(3.0, 28.0)),
+            CornerRadius::same(2),
+            accent,
+        );
+        let text_x = br.left() + 14.0;
+        let text_max = (br.width() - 14.0 - 48.0).max(60.0);
+        let target_name = target.author();
+        let first = truncate(&p, &format!("Replying to {target_name}"), theme::font_semibold(12.0), text_max);
+        p.text(
+            pos2(text_x, br.top() + 14.0),
+            Align2::LEFT_CENTER,
+            first,
+            theme::font_semibold(12.0),
+            if pal.dark { theme::mix(accent, Color32::WHITE, 0.15) } else { accent },
+        );
+        let preview = target.content.replace('\n', " ");
+        let second = truncate(&p, &preview, theme::font_regular(11.5), text_max);
+        p.text(
+            pos2(text_x, br.top() + 32.0),
+            Align2::LEFT_CENTER,
+            second,
+            theme::font_regular(11.5),
+            pal.text_secondary,
+        );
+        let cr = Rect::from_center_size(pos2(br.right() - 22.0, br.center().y), vec2(26.0, 26.0));
+        let cresp = ui
+            .interact(cr, id("chat_reply_cancel"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Cancel reply");
+        let ch = ctx.animate_bool_with_time(cresp.id.with("h"), cresp.hovered(), 0.1);
+        p.circle_filled(cr.center(), 13.0, theme::mix(pal.card, pal.text, 0.06 + 0.08 * ch));
+        icons::draw(
+            &p,
+            Icon::Close,
+            Rect::from_center_size(cr.center(), vec2(11.0, 11.0)),
+            theme::mix(pal.text_secondary, pal.text, ch),
+            1.7,
+            pal.card,
+        );
+        if cresp.clicked() {
+            cancel_reply = true;
+        }
+        cy += 46.0 + 10.0;
+    }
+    if let Some(e) = &send_error {
+        let eh = notice_h(&p, e, inner_w);
+        paint_notice(
+            &p,
+            Rect::from_min_size(pos2(left, cy), vec2(inner_w, eh)),
+            &Notice::error(e.clone()),
+            pal,
+        );
+        cy += eh + 10.0;
+    }
+
+    let send_w = 92.0;
+    let field_w = inner_w - send_w - 10.0;
+    let field_rect = Rect::from_min_size(pos2(left, cy), vec2(field_w, CHAT_INPUT_H));
+    let base = id("chat_composer");
+    let hit = ui.interact(field_rect, base.with("hit"), Sense::click());
+    let edit_id = base.with("edit");
+    let focused = ui.memory(|m| m.has_focus(edit_id));
+    let hover = ctx.animate_bool_with_time(base.with("hover"), hit.hovered(), 0.1);
+    p.rect_filled(field_rect, CornerRadius::same(13), pal.card_alt);
+    p.rect_stroke(
+        field_rect,
+        CornerRadius::same(13),
+        Stroke::new(
+            if focused { 1.5 } else { 1.0 },
+            if focused {
+                accent
+            } else {
+                theme::mix(pal.border, pal.border_strong, 0.5 * hover)
+            },
+        ),
+        StrokeKind::Inside,
+    );
+
+    // Enter sends; Shift+Enter adds a new line. The Enter press is consumed
+    // before the text box sees it so no stray newline is inserted.
+    let enter = ui.input(|i| {
+        i.key_pressed(Key::Enter)
+            && !i.modifiers.shift
+            && !i.modifiers.command
+            && !i.modifiers.ctrl
+            && !i.modifiers.alt
+    });
+    let mut submit = false;
+    if focused && enter {
+        ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        submit = true;
+    }
+
+    let edit_rect = field_rect.shrink2(vec2(2.0, 2.0));
+    let edit = egui::TextEdit::multiline(&mut app.groups.chat.draft)
+        .id(edit_id)
+        .hint_text(RichText::new("Write a message to your group…").color(pal.text_muted))
+        .frame(Frame::NONE)
+        .desired_width(edit_rect.width())
+        .desired_rows(2)
+        .margin(Margin::symmetric(12, 10))
+        .font(theme::font_regular(13.5))
+        .text_color(pal.text)
+        .char_limit(CHAT_MAX_CHARS);
+    // Same cursor-restore trick as the single-line fields above.
+    let cursor_before = ui.next_widget_position().y;
+    let edit_resp = ui.put(edit_rect, edit);
+    let cursor_after = ui.next_widget_position().y;
+    if cursor_before > cursor_after {
+        ui.add_space(cursor_before - cursor_after);
+    }
+    if hit.clicked() && !edit_resp.has_focus() {
+        edit_resp.request_focus();
+    }
+
+    let send_rect = Rect::from_min_size(
+        pos2(left + inner_w - send_w, cy + CHAT_INPUT_H - 44.0),
+        vec2(send_w, 44.0),
+    );
+    let draft_ready = !app.groups.chat.draft.trim().is_empty();
+    let can_send = !sending && draft_ready;
+    let send_clicked = button(
+        ui,
+        send_rect,
+        "chat_send",
+        if sending { "Sending…" } else { "Send" },
+        None,
+        Btn::Primary,
+        can_send,
+        pal,
+        accent,
+    );
+
+    let hint_y = cy + CHAT_INPUT_H + hint_gap + hint_h / 2.0;
+    let hint = if focused {
+        "Enter to send  ·  Shift+Enter for a new line"
+    } else {
+        "Click the box to write  ·  Enter sends  ·  Shift+Enter adds a line"
+    };
+    p.text(
+        pos2(left + 2.0, hint_y),
+        Align2::LEFT_CENTER,
+        hint,
+        theme::font_regular(11.5),
+        pal.text_muted,
+    );
+    let count = app.groups.chat.draft.chars().count();
+    p.text(
+        pos2(left + inner_w - 2.0, hint_y),
+        Align2::RIGHT_CENTER,
+        format!("{count}/{CHAT_MAX_CHARS}"),
+        theme::font_medium(11.5),
+        if count >= CHAT_MAX_CHARS { accent } else { pal.text_muted },
+    );
+
+    if cancel_reply {
+        app.group_chat_cancel_reply();
+    }
+    if refresh || retry {
+        app.group_chat_retry();
+    } else if let Some(m) = picked {
+        app.group_chat_reply(&m);
+    } else if submit || (send_clicked && can_send) {
+        app.group_chat_send();
     }
 }

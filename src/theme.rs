@@ -80,6 +80,93 @@ pub fn mode_accent(mode: Mode, dark: bool) -> Color32 {
     }
 }
 
+/// Visual style of the fullscreen timer display.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FullscreenStyle {
+    /// Original look: ring and accent colours in the current Light/Dark theme.
+    Classic,
+    /// Warm paper, sage accents, thin ring and light digits.
+    Calm,
+    /// Midnight blue, soft moonlit digits and a thin ring.
+    Night,
+    /// Monochrome: time, mode and a hairline progress line (no ring).
+    Minimal,
+    /// Black screen with two flip-clock cards (minutes / seconds) and round
+    /// white icon buttons.
+    Flip,
+    /// Black screen showing only the time digits; the controls fade in when the
+    /// pointer moves or rests near an edge.
+    TimeOnly,
+}
+
+impl Default for FullscreenStyle {
+    fn default() -> Self {
+        Self::Classic
+    }
+}
+
+impl FullscreenStyle {
+    pub const ALL: [FullscreenStyle; 6] = [
+        Self::Classic,
+        Self::Calm,
+        Self::Night,
+        Self::Minimal,
+        Self::Flip,
+        Self::TimeOnly,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Calm => "calm",
+            Self::Night => "night",
+            Self::Minimal => "minimal",
+            Self::Flip => "flip",
+            Self::TimeOnly => "timeonly",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "classic" => Some(Self::Classic),
+            "calm" => Some(Self::Calm),
+            "night" => Some(Self::Night),
+            "minimal" => Some(Self::Minimal),
+            "flip" => Some(Self::Flip),
+            "timeonly" => Some(Self::TimeOnly),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Calm => "Calm",
+            Self::Night => "Night",
+            Self::Minimal => "Minimal",
+            Self::Flip => "Flip",
+            Self::TimeOnly => "Time only",
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            Self::Classic => "Ring & accent - the original look",
+            Self::Calm => "Warm paper, sage accent, thin ring",
+            Self::Night => "Midnight blue, soft digits, thin ring",
+            Self::Minimal => "Monochrome: time and a hairline progress line",
+            Self::Flip => "Flip-clock cards on black, round white buttons",
+            Self::TimeOnly => "Only the time on black; mouse or keys reveal controls",
+        }
+    }
+
+    /// Next style in the settings order (wraps around).
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
 pub fn amber(dark: bool) -> Color32 {
     if dark {
         Color32::from_rgb(0xFF, 0xB4, 0x4D)
@@ -123,6 +210,10 @@ pub fn font_semibold(size: f32) -> FontId {
 }
 pub fn font_bold(size: f32) -> FontId {
     FontId::new(size, fam("ft-bold"))
+}
+/// Light weight — used for the big digits of the calm fullscreen styles.
+pub fn font_light(size: f32) -> FontId {
+    FontId::new(size, fam("ft-light"))
 }
 
 /// Loads Segoe UI (Windows system font) for every weight used by the app,
@@ -221,4 +312,31 @@ pub fn set_theme(ctx: &egui::Context, dark: bool) {
     } else {
         ThemePreference::Light
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_styles_have_stable_ids_and_cycle() {
+        let ids: Vec<&str> = FullscreenStyle::ALL.iter().map(|s| s.id()).collect();
+        assert_eq!(ids, ["classic", "calm", "night", "minimal", "flip", "timeonly"]);
+        for s in FullscreenStyle::ALL {
+            assert_eq!(FullscreenStyle::from_id(s.id()), Some(s));
+            assert!(!s.label().is_empty());
+            assert!(!s.desc().is_empty());
+        }
+        assert_eq!(FullscreenStyle::from_id("neon"), None);
+        assert_eq!(FullscreenStyle::from_id(""), None);
+        assert_eq!(FullscreenStyle::default(), FullscreenStyle::Classic);
+        let mut s = FullscreenStyle::Classic;
+        let mut order = Vec::new();
+        for _ in 0..6 {
+            order.push(s.id());
+            s = s.next();
+        }
+        assert_eq!(order, ["classic", "calm", "night", "minimal", "flip", "timeonly"]);
+        assert_eq!(s, FullscreenStyle::Classic);
+    }
 }

@@ -94,7 +94,7 @@ pub fn show(app: &mut FocusTodoApp, ui: &mut Ui, col: Rect, pal_in: &Palette) {
         let playing = app.audio.calm_playing();
         let playing_name = playing.as_deref().map(|id| app.sound_name(id));
         let selected_name = app.sound_name(&app.resolve_calm());
-        let pill_w = 116.0;
+        let pill_w = 104.0;
         let chips_right = chip_x - chip_gap;
         let pill_left = (timer_rect.right() - 20.0 - pill_w).max(chips_right + 8.0);
         let pill = Rect::from_min_max(
@@ -173,6 +173,36 @@ pub fn show(app: &mut FocusTodoApp, ui: &mut Ui, col: Rect, pal_in: &Palette) {
         if resp.clicked() {
             app.toggle_calm_quick();
         }
+
+        // Fullscreen / minimal display button, right next to the calm pill.
+        let fs_size = 34.0;
+        let fs_rect = Rect::from_min_size(
+            pos2(pill.left() - 8.0 - fs_size, chip_y + (chip_h - fs_size) / 2.0),
+            vec2(fs_size, fs_size),
+        );
+        let fs_resp = ui
+            .interact(fs_rect, id("timer_fullscreen"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Minimal fullscreen display (countdown or count up)  ·  F");
+        let fh = ctx.animate_bool_with_time(fs_resp.id.with("h"), fs_resp.hovered(), 0.1);
+        let fs_fill = theme::mix(pal.card_alt, pal.text, 0.07 + 0.05 * fh);
+        p.circle_filled(fs_rect.center(), fs_size / 2.0, fs_fill);
+        p.circle_stroke(
+            fs_rect.center(),
+            fs_size / 2.0 - 0.5,
+            Stroke::new(1.0, theme::mix(pal.border, pal.border_strong, fh)),
+        );
+        icons::draw(
+            &p,
+            Icon::Expand,
+            Rect::from_center_size(fs_rect.center(), vec2(16.0, 16.0)),
+            theme::mix(pal.text_secondary, accent, fh),
+            1.8,
+            fs_fill,
+        );
+        if fs_resp.clicked() {
+            app.enter_fullscreen(&ctx);
+        }
     }
 
     // Ring geometry (all values below are relative to the timer card's top)
@@ -197,25 +227,49 @@ pub fn show(app: &mut FocusTodoApp, ui: &mut Ui, col: Rect, pal_in: &Palette) {
     let track = theme::mix(pal.card, accent, if pal.dark { 0.24 } else { 0.14 });
     p.circle_stroke(center, ring_r, Stroke::new(sw, track));
 
-    // Progress arc (remaining time, depleting clockwise from 12 o'clock)
-    let frac = app.timer.fraction();
-    if frac > 0.9995 {
-        p.circle_stroke(center, ring_r, Stroke::new(sw, accent));
-    } else if frac > 0.0008 {
-        let sweep = frac * TAU;
-        let steps = ((sweep / (TAU / 120.0)).ceil() as usize).clamp(2, 120);
-        let mut pts = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            let a = -FRAC_PI_2 + sweep * (i as f32 / steps as f32);
-            pts.push(pos2(center.x + ring_r * a.cos(), center.y + ring_r * a.sin()));
-        }
+    // Progress arc (remaining time, depleting clockwise from 12 o'clock).
+    // Open-ended count-up sessions have no end, so they show a slowly orbiting
+    // arc instead (still while paused) to signal the session keeps going.
+    if app.timer.count_up {
+        let sweep = 1.35_f32;
+        let start = if app.timer.running {
+            let t = ctx.input(|i| i.time) as f32;
+            (t * 0.9) % TAU
+        } else {
+            -FRAC_PI_2 - sweep / 2.0
+        };
+        let steps = 28;
+        let pts: Vec<_> = (0..=steps)
+            .map(|i| {
+                let a = start + sweep * (i as f32 / steps as f32);
+                pos2(center.x + ring_r * a.cos(), center.y + ring_r * a.sin())
+            })
+            .collect();
         p.line(pts, Stroke::new(sw, accent));
-        // Rounded caps + handle at the moving tip
-        p.circle_filled(pos2(center.x, center.y - ring_r), sw / 2.0, accent);
-        let a = -FRAC_PI_2 + sweep;
-        let tip = pos2(center.x + ring_r * a.cos(), center.y + ring_r * a.sin());
-        p.circle_filled(tip, sw / 2.0 + 2.5, accent);
-        p.circle_filled(tip, 3.6, pal.card);
+        for a in [start, start + sweep] {
+            let c = pos2(center.x + ring_r * a.cos(), center.y + ring_r * a.sin());
+            p.circle_filled(c, sw / 2.0, accent);
+        }
+    } else {
+        let frac = app.timer.fraction();
+        if frac > 0.9995 {
+            p.circle_stroke(center, ring_r, Stroke::new(sw, accent));
+        } else if frac > 0.0008 {
+            let sweep = frac * TAU;
+            let steps = ((sweep / (TAU / 120.0)).ceil() as usize).clamp(2, 120);
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let a = -FRAC_PI_2 + sweep * (i as f32 / steps as f32);
+                pts.push(pos2(center.x + ring_r * a.cos(), center.y + ring_r * a.sin()));
+            }
+            p.line(pts, Stroke::new(sw, accent));
+            // Rounded caps + handle at the moving tip
+            p.circle_filled(pos2(center.x, center.y - ring_r), sw / 2.0, accent);
+            let a = -FRAC_PI_2 + sweep;
+            let tip = pos2(center.x + ring_r * a.cos(), center.y + ring_r * a.sin());
+            p.circle_filled(tip, sw / 2.0 + 2.5, accent);
+            p.circle_filled(tip, 3.6, pal.card);
+        }
     }
 
     // Time + caption (scales with the ring so it always fits on small windows)
@@ -228,6 +282,7 @@ pub fn show(app: &mut FocusTodoApp, ui: &mut Ui, col: Rect, pal_in: &Palette) {
         pal.text,
     );
     let caption = match mode {
+        Mode::Focus if app.timer.count_up => "FOCUS · COUNT UP",
         Mode::Focus => "FOCUS",
         Mode::ShortBreak => "SHORT BREAK",
         Mode::LongBreak => "LONG BREAK",
@@ -245,13 +300,18 @@ pub fn show(app: &mut FocusTodoApp, ui: &mut Ui, col: Rect, pal_in: &Palette) {
     let dots_cy = timer_rect.bottom() - bottom_pad - dots_h / 2.0;
     let side = 42.0;
 
-    // Reset
+    // Reset (or "Stop & save" during an open-ended count-up focus session)
+    let can_save = mode == Mode::Focus && app.timer.count_up && app.timer.count_up_minutes() >= 1;
     let reset_c = pos2(cx - 125.0, ccy);
     let reset_rect = Rect::from_center_size(reset_c, vec2(side, side));
     let reset_resp = ui
         .interact(reset_rect, id("timer_reset"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Reset timer  ·  R");
+        .on_hover_text(if can_save {
+            format!("Stop and save {} min of focus  ·  R", app.timer.count_up_minutes())
+        } else {
+            "Reset timer  ·  R".to_owned()
+        });
     let rh = ctx.animate_bool_with_time(reset_resp.id.with("h"), reset_resp.hovered(), 0.1);
     p.circle_filled(
         reset_c,
@@ -260,7 +320,7 @@ pub fn show(app: &mut FocusTodoApp, ui: &mut Ui, col: Rect, pal_in: &Palette) {
     );
     icons::draw(
         &p,
-        Icon::Reset,
+        if can_save { Icon::Stop } else { Icon::Reset },
         Rect::from_center_size(reset_c, vec2(19.0, 19.0)),
         theme::mix(pal.text_secondary, accent, rh),
         1.9,

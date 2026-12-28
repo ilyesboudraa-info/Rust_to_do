@@ -1,4 +1,4 @@
-//! Minimal client for the Focus To-Do account, group and score endpoints.
+//! Minimal client for the Focus To-Do account, group, discussion and score endpoints.
 //!
 //! This mirrors the requests the official Focus To-Do browser extension makes
 //! (session tokens are passed as form/query fields instead of cookies). The
@@ -138,6 +138,68 @@ pub struct GroupSync {
     pub group: Option<GroupInfo>,
 }
 
+/// One message of a group discussion, exactly as returned by
+/// `GET v62/group/message` (names are base64-encoded by the service).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ChatMessage {
+    pub id: String,
+    #[serde(rename = "groupId")]
+    pub group_id: String,
+    #[serde(rename = "userId")]
+    pub user_id: String,
+    pub username: String,
+    pub content: String,
+    #[serde(rename = "parentId")]
+    pub parent_id: String,
+    #[serde(rename = "replyMessageId")]
+    pub reply_message_id: String,
+    #[serde(rename = "replyUserId")]
+    pub reply_user_id: String,
+    #[serde(rename = "replyUsername")]
+    pub reply_username: String,
+    #[serde(rename = "dislikeNum", deserialize_with = "de_u64")]
+    pub dislike_num: u64,
+    #[serde(rename = "creationDate", deserialize_with = "de_u64")]
+    pub creation_date: u64,
+}
+
+impl ChatMessage {
+    /// True when this message is an answer inside another message's thread.
+    pub fn is_reply(&self) -> bool {
+        !self.parent_id.trim().is_empty()
+    }
+
+    /// Decoded display name of the sender ("Unknown member" if missing).
+    pub fn author(&self) -> String {
+        decode_display_name(&self.username).unwrap_or_else(|| "Unknown member".to_owned())
+    }
+
+    /// Decoded display name of the member this message answers, if any.
+    pub fn reply_author(&self) -> Option<String> {
+        decode_display_name(&self.reply_username)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct MessagesResp {
+    status: i64,
+    #[serde(rename = "errMsg")]
+    err_msg: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    timestamp: Option<i64>,
+    #[serde(default, deserialize_with = "de_messages")]
+    messages: Vec<ChatMessage>,
+}
+
+/// Result of a group discussion sync: new messages plus the cursor to send
+/// on the next poll.
+pub struct GroupChatPage {
+    pub messages: Vec<ChatMessage>,
+    pub timestamp: i64,
+}
+
 pub struct RenameOutcome {
     pub name: String,
     pub name_b64: String,
@@ -185,6 +247,16 @@ fn de_opt_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>,
     }
 }
 
+/// Parses the message list entry by entry so one malformed message can never
+/// hide the rest of the discussion.
+fn de_messages<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<ChatMessage>, D::Error> {
+    let values = Vec::<Value>::deserialize(deserializer).unwrap_or_default();
+    Ok(values
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<ChatMessage>(value).ok())
+        .collect())
+}
+
 // ---------------------------------------------------------------------------
 // Encoding + HTTP plumbing
 // ---------------------------------------------------------------------------
@@ -206,10 +278,10 @@ fn urlencode(input: &str) -> String {
     out
 }
 
-fn encode_form(pairs: &[(&str, &str)]) -> String {
+fn encode_form<S: AsRef<str>>(pairs: &[(S, S)]) -> String {
     pairs
         .iter()
-        .map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v)))
+        .map(|(k, v)| format!("{}={}", urlencode(k.as_ref()), urlencode(v.as_ref())))
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -239,7 +311,7 @@ enum Verb {
     Post,
 }
 
-fn call(verb: Verb, path: &str, form: &[(&str, &str)]) -> Result<String, ApiError> {
+fn call<S: AsRef<str>>(verb: Verb, path: &str, form: &[(S, S)]) -> Result<String, ApiError> {
     let encoded = encode_form(form);
     let mut last_problem = String::new();
     for base in [PRIMARY_BASE, FALLBACK_BASE] {
@@ -305,6 +377,95 @@ fn decode_name(encoded: &str) -> Option<String> {
 
 fn encode_name(name: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(name.as_bytes())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Best-effort `%XX` decoder (leaves stray `%` characters untouched).
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Mirrors the official client's `encodeToURL` helper: like
+/// `encodeURIComponent`, except spaces become `+` and `=`, `+`, `/` are kept
+/// literal (so base64 name tokens survive the trip through the form body).
+fn url_encode_name(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len() + 8);
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*'
+            | b'\'' | b'(' | b')' => out.push(b as char),
+            b' ' => out.push('+'),
+            b'=' | b'+' | b'/' => out.push(b as char),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+/// Decodes the display names used in chat payloads (base64, possibly URL
+/// encoded by the Android client), falling back to the raw value if the
+/// service ever returns a plain name.
+fn decode_display_name(encoded: &str) -> Option<String> {
+    let raw = encoded.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<String> = vec![raw.to_owned()];
+    if raw.contains('%') {
+        if let Some(decoded) = percent_decode(raw) {
+            if !candidates.contains(&decoded) {
+                candidates.push(decoded);
+            }
+        }
+    }
+    if raw.contains('+') {
+        let plus_as_space = raw.replace('+', " ");
+        if let Some(decoded) = percent_decode(&plus_as_space) {
+            if !candidates.contains(&decoded) {
+                candidates.push(decoded);
+            }
+        }
+    }
+    for candidate in &candidates {
+        if let Some(decoded) = decode_name(candidate) {
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    // Not base64: show the (possibly URL-decoded) plain name.
+    candidates
+        .last()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 fn login_error(err_msg: Option<&str>) -> ApiError {
@@ -534,6 +695,98 @@ pub fn groups_by_ids(account: &FocusAccount, ids: &[String]) -> Result<Vec<Group
     Ok(resp.groups)
 }
 
+/// Fetches group messages created after `since_ms`. Focus To-Do keeps roughly
+/// the last 14 days, so callers pass `now - 14 days` for a first load and the
+/// returned [`GroupChatPage::timestamp`] for later incremental polls.
+pub fn group_messages(account: &FocusAccount, group_id: &str, since_ms: i64) -> Result<GroupChatPage, ApiError> {
+    let since = since_ms.to_string();
+    let body = call(
+        Verb::Get,
+        "v62/group/message",
+        &[
+            ("groupId", group_id),
+            ("timestamp", since.as_str()),
+            ("acct", account.acct.as_str()),
+            ("pid", account.pid.as_str()),
+            ("uid", account.uid.as_str()),
+        ],
+    )?;
+    let resp: MessagesResp = parse(&body, "group messages")?;
+    if resp.status != 0 {
+        return Err(status_error(
+            resp.status,
+            resp.err_msg.as_deref(),
+            "Could not load the group discussion.",
+        ));
+    }
+    Ok(GroupChatPage {
+        messages: resp.messages,
+        timestamp: resp.timestamp.unwrap_or(0),
+    })
+}
+
+/// Form fields of a `POST v62/group/message` request, matching the official
+/// client: `username` is the account's base64 name token in `encodeToURL`
+/// form, and replies reference both the thread root (`parentId`) and the
+/// exact message they answer (`replyMessageId`).
+fn message_form(
+    account: &FocusAccount,
+    group_id: &str,
+    content: &str,
+    reply_to: Option<&ChatMessage>,
+) -> Vec<(String, String)> {
+    let fallback_name;
+    let name_token = if account.name_b64.trim().is_empty() {
+        fallback_name = encode_name(&account.name);
+        fallback_name.as_str()
+    } else {
+        account.name_b64.as_str()
+    };
+    let (parent, reply_mid, reply_uid, reply_uname) = match reply_to {
+        Some(m) => (
+            if m.is_reply() { m.parent_id.as_str() } else { m.id.as_str() },
+            m.id.as_str(),
+            m.user_id.as_str(),
+            url_encode_name(&m.username),
+        ),
+        None => ("", "", "", String::new()),
+    };
+    vec![
+        ("groupId".to_owned(), group_id.to_owned()),
+        ("content".to_owned(), content.to_owned()),
+        ("username".to_owned(), url_encode_name(name_token)),
+        ("parentId".to_owned(), parent.to_owned()),
+        ("replyMessageId".to_owned(), reply_mid.to_owned()),
+        ("replyUserId".to_owned(), reply_uid.to_owned()),
+        ("replyUsername".to_owned(), reply_uname),
+        ("acct".to_owned(), account.acct.clone()),
+        ("pid".to_owned(), account.pid.clone()),
+        ("uid".to_owned(), account.uid.clone()),
+    ]
+}
+
+/// Posts a message to a group discussion. When `reply_to` is given the
+/// message is attached to that message's thread (or to its parent thread when
+/// answering a reply, like the official client does).
+pub fn send_group_message(
+    account: &FocusAccount,
+    group_id: &str,
+    content: &str,
+    reply_to: Option<&ChatMessage>,
+) -> Result<(), ApiError> {
+    let form = message_form(account, group_id, content, reply_to);
+    let body = call(Verb::Post, "v62/group/message", &form)?;
+    let resp: StatusResp = parse(&body, "message send")?;
+    if resp.status != 0 {
+        return Err(status_error(
+            resp.status,
+            resp.err_msg.as_deref(),
+            "Focus To-Do didn't accept your message. Please try again.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn upload_pomodoro_time(
     account: &FocusAccount,
     today_secs: u64,
@@ -584,5 +837,143 @@ mod tests {
         assert_eq!(decode_name(&b64).as_deref(), Some("Rust-To-Do"));
         assert_eq!(decode_name("UnVzdC1Uby1Ebw==").as_deref(), Some("Rust-To-Do"));
         assert_eq!(decode_name(""), None);
+    }
+
+    #[test]
+    fn chat_messages_parse_leniently_and_decode_names() {
+        // Mirrors the real `v62/group/message` payload: numeric creation dates,
+        // extra/missing optional fields, base64 display names.
+        let json = r#"{
+            "status": 0,
+            "timestamp": 1798367780463,
+            "messages": [
+                {
+                    "id": "m-1", "groupId": "3VWOR", "userId": "u-1",
+                    "username": "UnVzdC1Uby1Ebw==", "content": "Hello group 👋",
+                    "parentId": "", "replyMessageId": "", "replyUserId": "",
+                    "replyUsername": "", "dislikeNum": 0, "creationDate": 1797763454458,
+                    "unexpected": true
+                },
+                {
+                    "id": "m-2", "groupId": "3VWOR", "userId": "u-2",
+                    "username": "TGVzIGFtaXM=", "content": "Hi!",
+                    "parentId": "m-1", "replyMessageId": "m-1", "replyUserId": "u-1",
+                    "replyUsername": "UnVzdC1Uby1Ebw==", "creationDate": "1797763999000"
+                },
+                "not a message object",
+                { "id": "m-3" }
+            ]
+        }"#;
+        let resp: MessagesResp = serde_json::from_str(json).expect("payload must parse");
+        assert_eq!(resp.status, 0);
+        assert_eq!(resp.timestamp, Some(1798367780463));
+        assert_eq!(resp.messages.len(), 3);
+
+        let root = &resp.messages[0];
+        assert_eq!(root.author(), "Rust-To-Do");
+        assert!(!root.is_reply());
+        assert_eq!(root.reply_author(), None);
+        assert_eq!(root.content, "Hello group 👋");
+
+        let reply = &resp.messages[1];
+        assert_eq!(reply.author(), "Les amis");
+        assert!(reply.is_reply());
+        assert_eq!(reply.reply_author().as_deref(), Some("Rust-To-Do"));
+        assert_eq!(reply.creation_date, 1797763999000);
+        assert_eq!(reply.dislike_num, 0);
+
+        let sparse = &resp.messages[2];
+        assert_eq!(sparse.content, "");
+        assert_eq!(sparse.creation_date, 0);
+        assert_eq!(sparse.author(), "Unknown member");
+        assert!(!sparse.is_reply());
+    }
+
+    #[test]
+    fn plain_chat_names_are_kept_when_not_base64() {
+        assert_eq!(decode_display_name("  Amina  ").as_deref(), Some("Amina"));
+        assert_eq!(decode_display_name("Amina B").as_deref(), Some("Amina B"));
+        assert_eq!(decode_display_name("   "), None);
+        assert_eq!(decode_display_name("8.21.24").as_deref(), Some("8.21.24"));
+    }
+
+    #[test]
+    fn chat_names_decode_url_encoded_unicode_and_keep_plus_tokens() {
+        // Real names seen in `v62/group/message`: unicode base64 tokens.
+        let _ = "SVNTQU0gWU9VTlNJ"; // "ISSAM YOUNSI" (ASCII base64)
+        let amina = encode_name("Amina ☕");
+        assert!(amina.contains('=') || amina.len() % 4 == 0);
+        assert_eq!(decode_display_name(&amina).as_deref(), Some("Amina ☕"));
+        assert_eq!(decode_display_name(&url_encode_name(&amina)).as_deref(), Some("Amina ☕"));
+        // `+` inside a raw base64 token must not be turned into a space.
+        let with_plus = "8J+kjdiz2YrZhdin";
+        assert_eq!(decode_display_name(with_plus).as_deref(), Some("🤍سيما"));
+        // Percent-encoded form (Android client) still decodes.
+        assert_eq!(decode_display_name("Amina%20B").as_deref(), Some("Amina B"));
+        // Unknown/garbage tokens are shown verbatim instead of vanishing.
+        assert_eq!(decode_display_name("~?~").as_deref(), Some("~?~"));
+    }
+
+    #[test]
+    fn chat_post_form_matches_the_official_client() {
+        let account = FocusAccount {
+            acct: "acct-1".to_owned(),
+            pid: "pid-1".to_owned(),
+            uid: "uid-me".to_owned(),
+            name: "Amina ☕".to_owned(),
+            name_b64: encode_name("Amina ☕"),
+            ..Default::default()
+        };
+        // Top-level message: empty reply fields, encoded name token.
+        let form = message_form(&account, "3VWOR", "Hello group", None);
+        let get = |k: &str| form.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!(get("groupId"), "3VWOR");
+        assert_eq!(get("content"), "Hello group");
+        assert_eq!(get("acct"), "acct-1");
+        assert_eq!(get("pid"), "pid-1");
+        assert_eq!(get("uid"), "uid-me");
+        assert_eq!(get("username"), url_encode_name(&account.name_b64));
+        assert_eq!(get("parentId"), "");
+        assert_eq!(get("replyMessageId"), "");
+        assert_eq!(get("replyUserId"), "");
+        assert_eq!(get("replyUsername"), "");
+
+        // Answering a top-level message: parentId = its own id.
+        let parent = ChatMessage {
+            id: "m-root".to_owned(),
+            user_id: "uid-2".to_owned(),
+            username: encode_name("Amina ☕"),
+            ..Default::default()
+        };
+        let form = message_form(&account, "3VWOR", "Hi!", Some(&parent));
+        let get = |k: &str| form.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!(get("parentId"), "m-root");
+        assert_eq!(get("replyMessageId"), "m-root");
+        assert_eq!(get("replyUserId"), "uid-2");
+        assert_eq!(get("replyUsername"), url_encode_name(&parent.username));
+
+        // Answering a reply: parentId stays the thread root, replyMessageId is the reply.
+        let reply = ChatMessage {
+            id: "m-reply".to_owned(),
+            user_id: "uid-3".to_owned(),
+            username: encode_name("Rust-To-Do"),
+            parent_id: "m-root".to_owned(),
+            reply_message_id: "m-root".to_owned(),
+            ..Default::default()
+        };
+        let form = message_form(&account, "3VWOR", "Thanks!", Some(&reply));
+        let get = |k: &str| form.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!(get("parentId"), "m-root");
+        assert_eq!(get("replyMessageId"), "m-reply");
+        assert_eq!(get("replyUserId"), "uid-3");
+        assert_eq!(get("replyUsername"), url_encode_name(&reply.username));
+    }
+
+    #[test]
+    fn url_encoding_name_tokens_mirrors_encode_to_url() {
+        assert_eq!(url_encode_name("UnVzdC1Uby1Ebw=="), "UnVzdC1Uby1Ebw==");
+        assert_eq!(url_encode_name("ab+cd/ef"), "ab+cd/ef");
+        assert_eq!(url_encode_name("a b"), "a+b");
+        assert_eq!(url_encode_name("a&b"), "a%26b");
     }
 }

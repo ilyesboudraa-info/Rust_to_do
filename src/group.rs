@@ -1,5 +1,6 @@
 //! Runtime glue for the Focus To-Do Groups feature: background requests,
-//! state transitions, score uploads and focus-presence updates.
+//! state transitions, score uploads, focus-presence updates and the group
+//! discussion (chat) sync.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,7 +11,7 @@ use chrono::{Datelike, Local, TimeZone, Weekday};
 use eframe::egui;
 
 use crate::app::{FocusTodoApp, Tab};
-use crate::focus_api::{self as api, ApiError, GroupInfo, GroupUser};
+use crate::focus_api::{self as api, ApiError, ChatMessage, GroupInfo, GroupUser};
 use crate::model::{self, FocusAccount, Mode};
 
 /// The display name this app offers to set on the Focus To-Do account.
@@ -18,6 +19,17 @@ pub const TARGET_NAME: &str = "Rust-To-Do";
 /// Focus To-Do lets one account be in at most three groups.
 pub const MAX_GROUPS: usize = 3;
 const DISCOVER_BATCH: usize = 3;
+
+/// Longest message Focus To-Do accepts, in characters.
+pub const CHAT_MAX_CHARS: usize = 500;
+/// Most recent top-level threads shown in the discussion card.
+pub const CHAT_THREAD_LIMIT: usize = 40;
+/// Focus To-Do keeps roughly the last 14 days of group messages.
+pub const CHAT_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+/// How often the open discussion polls for new messages.
+const CHAT_POLL: Duration = Duration::from_secs(12);
+/// Retry delay after a failed poll, so a broken connection is not hammered.
+const CHAT_RETRY: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NoticeKind {
@@ -55,9 +67,68 @@ pub struct GroupDetail {
     req_gen: u64,
 }
 
+/// Group discussion (chat) state for the currently open group.
+pub struct ChatRt {
+    /// Group the loaded messages belong to (`None` when no group is open).
+    pub group_id: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    /// Incremental sync cursor returned by Focus To-Do.
+    cursor: Option<i64>,
+    /// True once the first sync of this group succeeded.
+    pub loaded: bool,
+    pub loading: bool,
+    /// Last sync error (shown instead of / above the thread list).
+    pub error: Option<String>,
+    pub last_ok: Option<Instant>,
+    last_attempt: Option<Instant>,
+    pub sending: bool,
+    pub send_error: Option<String>,
+    /// Message the next sent message answers, if any.
+    pub reply_to: Option<ChatMessage>,
+    pub draft: String,
+    /// Bumped whenever the open group changes so stale replies are dropped.
+    generation: u64,
+}
+
+impl Default for ChatRt {
+    fn default() -> Self {
+        Self {
+            group_id: None,
+            messages: Vec::new(),
+            cursor: None,
+            loaded: false,
+            loading: false,
+            error: None,
+            last_ok: None,
+            last_attempt: None,
+            sending: false,
+            send_error: None,
+            reply_to: None,
+            draft: String::new(),
+            generation: 0,
+        }
+    }
+}
+
+impl ChatRt {
+    /// Switches the chat to `group_id` (or to no group) and drops old state.
+    fn open(&mut self, group_id: Option<&str>) {
+        let draft = if group_id.is_some() { std::mem::take(&mut self.draft) } else { String::new() };
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            group_id: group_id.map(str::to_owned),
+            draft,
+            ..Self::default()
+        };
+    }
+}
+
 pub struct GroupRt {
     tx: Sender<GroupMsg>,
     rx: Receiver<GroupMsg>,
+
+    // Open group's discussion
+    pub chat: ChatRt,
 
     // Form inputs
     pub email_input: String,
@@ -112,6 +183,7 @@ impl GroupRt {
         Self {
             tx,
             rx,
+            chat: ChatRt::default(),
             email_input: account.map(|a| a.email.clone()).unwrap_or_default(),
             password_input: String::new(),
             name_input: default_name_input(account),
@@ -165,6 +237,20 @@ enum GroupMsg {
     DiscoverIds { uid: String, result: Result<Vec<String>, ApiError> },
     DiscoverGroups { uid: String, result: Result<Vec<GroupInfo>, ApiError> },
     ScoreUploaded { uid: String, increment: u64, result: Result<(), ApiError> },
+    ChatMessages {
+        uid: String,
+        group_id: String,
+        generation: u64,
+        result: Result<api::GroupChatPage, ApiError>,
+    },
+    ChatSent {
+        uid: String,
+        group_id: String,
+        generation: u64,
+        content: String,
+        reply_to: Option<ChatMessage>,
+        result: Result<(), ApiError>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +345,7 @@ impl FocusTodoApp {
         g.join_notice = None;
         g.page_notice = None;
         g.last_upload_attempt = None;
+        g.chat.open(None);
         g.login_seq = g.login_seq.wrapping_add(1);
     }
 
@@ -283,6 +370,7 @@ impl FocusTodoApp {
         self.groups.confirm_leave = false;
         self.groups.leave_error = None;
         self.groups.page_notice = None;
+        self.groups.chat.open(None);
         self.dirty = true;
         self.group_fetch_detail(id.to_owned());
     }
@@ -293,7 +381,117 @@ impl FocusTodoApp {
         self.groups.confirm_leave = false;
         self.groups.leave_error = None;
         self.groups.page_notice = None;
+        self.groups.chat.open(None);
         self.dirty = true;
+    }
+
+    // ----- group discussion (chat) ------------------------------------------
+
+    /// Starts (or retries) loading the discussion of the open group. `reset`
+    /// forgets the sync cursor and re-reads the whole 14-day window.
+    pub fn group_chat_fetch(&mut self, reset: bool) {
+        let Some(acc) = self.group_account().cloned() else {
+            return;
+        };
+        let Some(group_id) = self.groups.chat.group_id.clone() else {
+            return;
+        };
+        if self.groups.chat.loading {
+            return;
+        }
+        if reset {
+            self.groups.chat.cursor = None;
+        }
+        let since = self
+            .groups
+            .chat
+            .cursor
+            .unwrap_or_else(|| model::now_ms() - CHAT_WINDOW_MS);
+        self.groups.chat.loading = true;
+        self.groups.chat.error = None;
+        self.groups.chat.last_attempt = Some(Instant::now());
+        let tx = self.groups.tx.clone();
+        let generation = self.groups.chat.generation;
+        let uid = acc.uid.clone();
+        thread::spawn(move || {
+            let result = api::group_messages(&acc, &group_id, since);
+            let _ = tx.send(GroupMsg::ChatMessages {
+                uid,
+                group_id,
+                generation,
+                result,
+            });
+        });
+    }
+
+    /// "Try again" / Refresh button in the discussion card.
+    pub fn group_chat_retry(&mut self) {
+        let reset = self.groups.chat.messages.is_empty() || self.groups.chat.cursor.is_none();
+        if reset {
+            self.groups.chat.error = None;
+        }
+        self.group_chat_fetch(reset);
+    }
+
+    /// Sends the draft as a new message (or as a reply to `reply_to`).
+    pub fn group_chat_send(&mut self) {
+        let Some(acc) = self.group_account().cloned() else {
+            return;
+        };
+        if self.groups.chat.sending || self.groups.chat.group_id.is_none() {
+            return;
+        }
+        let Some(group_id) = self.groups.chat.group_id.clone() else {
+            return;
+        };
+        let content: String = self
+            .groups
+            .chat
+            .draft
+            .trim()
+            .chars()
+            .take(CHAT_MAX_CHARS)
+            .collect();
+        if content.is_empty() {
+            return;
+        }
+        let reply_to = self.groups.chat.reply_to.clone();
+        // Clear the composer right away, like the official client; the text is
+        // restored if Focus To-Do rejects the message.
+        self.groups.chat.draft.clear();
+        self.groups.chat.reply_to = None;
+        self.groups.chat.sending = true;
+        self.groups.chat.send_error = None;
+        let tx = self.groups.tx.clone();
+        let generation = self.groups.chat.generation;
+        let uid = acc.uid.clone();
+        let sent = content.clone();
+        thread::spawn(move || {
+            let result = api::send_group_message(&acc, &group_id, &sent, reply_to.as_ref());
+            let _ = tx.send(GroupMsg::ChatSent {
+                uid,
+                group_id,
+                generation,
+                content: sent,
+                reply_to,
+                result,
+            });
+        });
+    }
+
+    /// Picks a message to answer (members can't reply to their own messages,
+    /// like in Focus To-Do).
+    pub fn group_chat_reply(&mut self, msg: &ChatMessage) {
+        let mine = self.group_account().is_some_and(|a| a.uid == msg.user_id);
+        if mine || self.groups.chat.sending {
+            return;
+        }
+        self.groups.chat.send_error = None;
+        self.groups.chat.reply_to = Some(msg.clone());
+    }
+
+    pub fn group_chat_cancel_reply(&mut self) {
+        self.groups.chat.reply_to = None;
     }
 
     pub fn group_join_code(&mut self) {
@@ -628,7 +826,26 @@ impl FocusTodoApp {
                     Some(_) | None => true,
                 };
                 if !have || due {
-                    self.group_fetch_detail(sel);
+                    self.group_fetch_detail(sel.clone());
+                }
+
+                // Keep the open discussion synced: load the 14-day window when
+                // the group opens, then poll incrementally.
+                if self.group_logged_in() {
+                    if self.groups.chat.group_id.as_deref() != Some(sel.as_str()) {
+                        self.groups.chat.open(Some(&sel));
+                        self.group_chat_fetch(true);
+                    } else if !self.groups.chat.loading && !self.groups.chat.sending {
+                        let wait = if self.groups.chat.error.is_some() { CHAT_RETRY } else { CHAT_POLL };
+                        let due = self
+                            .groups
+                            .chat
+                            .last_attempt
+                            .map_or(true, |t| t.elapsed() >= wait);
+                        if due {
+                            self.group_chat_fetch(false);
+                        }
+                    }
                 }
             }
         }
@@ -651,6 +868,8 @@ impl FocusTodoApp {
             || g.discover_pending
             || g.upload_pending
             || g.detail.as_ref().is_some_and(|d| d.loading)
+            || g.chat.loading
+            || g.chat.sending
     }
 
     fn handle_group_messages(&mut self) -> bool {
@@ -673,6 +892,12 @@ impl FocusTodoApp {
             GroupMsg::DiscoverIds { uid, result } => self.on_discover_ids(uid, result),
             GroupMsg::DiscoverGroups { uid, result } => self.on_discover_groups(uid, result),
             GroupMsg::ScoreUploaded { uid, increment, result } => self.on_score_uploaded(uid, increment, result),
+            GroupMsg::ChatMessages { uid, group_id, generation, result } => {
+                self.on_chat_messages(uid, group_id, generation, result)
+            }
+            GroupMsg::ChatSent { uid, group_id, generation, content, reply_to, result } => {
+                self.on_chat_sent(uid, group_id, generation, content, reply_to, result)
+            }
         }
     }
 }
@@ -718,6 +943,7 @@ impl FocusTodoApp {
                     g.upload_pending = false;
                     g.page_notice = None;
                     g.last_upload_attempt = None;
+                    g.chat.open(None);
                 }
                 self.data.focus = Some(acc);
                 self.data.selected_group = None;
@@ -788,6 +1014,7 @@ impl FocusTodoApp {
                         self.groups.detail = None;
                         self.groups.confirm_leave = false;
                         self.groups.leave_error = None;
+                        self.groups.chat.open(None);
                         self.dirty = true;
                     }
                 }
@@ -907,6 +1134,7 @@ impl FocusTodoApp {
                 self.groups.detail = None;
                 self.groups.confirm_leave = false;
                 self.groups.leave_error = None;
+                self.groups.chat.open(None);
                 self.groups.page_notice = Some(Notice::success(format!("You left {name}.")));
                 self.group_fetch_groups_refresh();
             }
@@ -949,6 +1177,87 @@ impl FocusTodoApp {
             }
             Err(err) => {
                 self.groups.discover_error = Some(err.message);
+            }
+        }
+    }
+
+    fn on_chat_messages(
+        &mut self,
+        uid: String,
+        group_id: String,
+        generation: u64,
+        result: Result<api::GroupChatPage, ApiError>,
+    ) {
+        let account_ok = self.group_account().map(|a| a.uid.as_str()) == Some(uid.as_str());
+        let current = self.groups.chat.group_id.as_deref() == Some(group_id.as_str())
+            && self.groups.chat.generation == generation;
+        if !account_ok || !current {
+            return;
+        }
+        let chat = &mut self.groups.chat;
+        chat.loading = false;
+        chat.last_attempt = Some(Instant::now());
+        match result {
+            Ok(page) => {
+                merge_chat_messages(&mut chat.messages, page.messages);
+                if page.timestamp > 0 {
+                    // Never move the cursor backwards, otherwise the same
+                    // messages would be fetched again on every poll.
+                    chat.cursor = Some(match chat.cursor {
+                        Some(old) => old.max(page.timestamp),
+                        None => page.timestamp,
+                    });
+                }
+                chat.loaded = true;
+                chat.error = None;
+                chat.last_ok = Some(Instant::now());
+            }
+            Err(err) => {
+                chat.error = Some(if err.session_expired {
+                    "Your Focus To-Do session has expired. Sign out and sign in again to read and send messages.".to_owned()
+                } else {
+                    err.message
+                });
+            }
+        }
+    }
+
+    fn on_chat_sent(
+        &mut self,
+        uid: String,
+        group_id: String,
+        generation: u64,
+        content: String,
+        reply_to: Option<ChatMessage>,
+        result: Result<(), ApiError>,
+    ) {
+        let account_ok = self.group_account().map(|a| a.uid.as_str()) == Some(uid.as_str());
+        let current = self.groups.chat.group_id.as_deref() == Some(group_id.as_str())
+            && self.groups.chat.generation == generation;
+        if !account_ok || !current {
+            return;
+        }
+        let chat = &mut self.groups.chat;
+        chat.sending = false;
+        match result {
+            Ok(()) => {
+                chat.send_error = None;
+                // Pull the stored message (with its server id and timestamp) right away.
+                chat.last_attempt = None;
+            }
+            Err(err) => {
+                // Give the text back so nothing typed is lost; the user can retry.
+                if chat.draft.trim().is_empty() {
+                    chat.draft = content;
+                }
+                if chat.reply_to.is_none() {
+                    chat.reply_to = reply_to;
+                }
+                chat.send_error = Some(if err.session_expired {
+                    "Your Focus To-Do session has expired. Sign out and sign in again to send messages.".to_owned()
+                } else {
+                    err.message
+                });
             }
         }
     }
@@ -1020,6 +1329,140 @@ pub fn member_today_week(u: &GroupUser, now_ms: i64) -> (u64, u64) {
     (today, week)
 }
 
+// ---------------------------------------------------------------------------
+// Discussion (chat) helpers
+// ---------------------------------------------------------------------------
+
+/// A top-level message together with the answers posted under it.
+pub struct ChatThread {
+    pub root: ChatMessage,
+    pub replies: Vec<ChatMessage>,
+}
+
+/// The thread list ready to display, oldest first (latest thread at the
+/// bottom, right above the composer).
+pub struct ChatThreads {
+    pub threads: Vec<ChatThread>,
+    /// Top-level threads inside the 14-day window, before the display cap.
+    pub total_threads: usize,
+    /// Messages shown (thread roots + their replies).
+    pub shown_messages: usize,
+}
+
+/// Organises raw server messages into threads like the official client: only
+/// top-level messages from the last 14 days start a thread (newest `limit`
+/// kept), replies are attached to their root by `parentId` and sorted oldest
+/// first. Replies whose root fell out of the window are not shown.
+pub fn chat_threads(messages: &[ChatMessage], now_ms: i64, limit: usize) -> ChatThreads {
+    let cutoff = now_ms - CHAT_WINDOW_MS;
+    let mut roots: Vec<&ChatMessage> = messages
+        .iter()
+        .filter(|m| !m.is_reply())
+        .filter(|m| m.creation_date == 0 || m.creation_date as i64 >= cutoff)
+        .collect();
+    roots.sort_by(|a, b| {
+        a.creation_date
+            .cmp(&b.creation_date)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let total_threads = roots.len();
+    if roots.len() > limit {
+        roots.drain(..roots.len() - limit);
+    }
+    let mut threads: Vec<ChatThread> = Vec::with_capacity(roots.len());
+    let mut shown_messages = 0usize;
+    for root in roots {
+        let mut replies: Vec<ChatMessage> = messages
+            .iter()
+            .filter(|m| m.is_reply() && m.parent_id == root.id && m.id != root.id)
+            .cloned()
+            .collect();
+        replies.sort_by(|a, b| {
+            a.creation_date
+                .cmp(&b.creation_date)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        shown_messages += 1 + replies.len();
+        threads.push(ChatThread {
+            root: root.clone(),
+            replies,
+        });
+    }
+    ChatThreads {
+        threads,
+        total_threads,
+        shown_messages,
+    }
+}
+
+/// Merges freshly fetched messages into the local list by message id (the
+/// server sends updates as well as new messages). Returns `true` when
+/// anything was added or changed.
+pub fn merge_chat_messages(local: &mut Vec<ChatMessage>, incoming: Vec<ChatMessage>) -> bool {
+    let mut changed = false;
+    for msg in incoming {
+        if msg.id.trim().is_empty() {
+            continue;
+        }
+        match local.iter_mut().find(|m| m.id == msg.id) {
+            Some(existing) => {
+                if existing.content != msg.content
+                    || existing.parent_id != msg.parent_id
+                    || existing.reply_message_id != msg.reply_message_id
+                    || existing.reply_username != msg.reply_username
+                    || existing.username != msg.username
+                    || existing.creation_date != msg.creation_date
+                {
+                    *existing = msg;
+                    changed = true;
+                }
+            }
+            None => {
+                local.push(msg);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn short_date(ms: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let Some(dt) = Local.timestamp_millis_opt(ms as i64).single() else {
+        return String::new();
+    };
+    let month = MONTHS[(dt.month0() as usize).min(11)];
+    let now_year = Local::now().year();
+    if dt.year() == now_year {
+        format!("{month} {}", dt.day())
+    } else {
+        format!("{month} {} {}", dt.day(), dt.year())
+    }
+}
+
+/// Compact "time ago" label used on chat bubbles.
+pub fn chat_time_label(ms: u64, now_ms: i64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let diff_ms = now_ms - ms as i64;
+    if diff_ms < 60_000 {
+        return "just now".to_owned();
+    }
+    let secs = diff_ms / 1000;
+    if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else if secs < 7 * 86_400 {
+        format!("{}d ago", secs / 86_400)
+    } else {
+        short_date(ms)
+    }
+}
+
 /// Fills gaps in freshly synced group info from what we already knew, so a
 /// sparse `/v61/group/sync` payload never blanks out the member count or name.
 fn merge_group(old: Option<GroupInfo>, new: GroupInfo) -> GroupInfo {
@@ -1037,5 +1480,130 @@ fn merge_group(old: Option<GroupInfo>, new: GroupInfo) -> GroupInfo {
         leader_id: if new.leader_id.is_empty() { old.leader_id } else { new.leader_id },
         creation_date: if new.creation_date > 0 { new.creation_date } else { old.creation_date },
         hidden: new.hidden || old.hidden,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: &str, parent: &str, date_ms: i64) -> ChatMessage {
+        ChatMessage {
+            id: id.to_owned(),
+            group_id: "3VWOR".to_owned(),
+            user_id: format!("u-{id}"),
+            username: "VGVzdA==".to_owned(),
+            content: format!("content {id}"),
+            parent_id: parent.to_owned(),
+            creation_date: date_ms.max(0) as u64,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chat_threads_group_replies_and_keep_the_newest_threads() {
+        let now = 1_800_000_000_000_i64;
+        let day = 86_400_000_i64;
+        let hour = 3_600_000_i64;
+        let messages = vec![
+            // Older than the 14-day window: must not start a thread.
+            msg("old", "", now - 20 * day),
+            // Root with two replies, listed out of order.
+            msg("r1", "", now - 3 * day),
+            msg("a2", "r1", now - 3 * day + 30_000),
+            msg("a1", "r1", now - 3 * day + 10_000),
+            msg("r2", "", now - 2 * day),
+            msg("r3", "", now - hour),
+            msg("b1", "r3", now - hour + 5_000),
+            // Reply whose root is no longer in the window: dropped.
+            msg("orphan", "gone", now - hour),
+            // Reply pointing at an old root: dropped with it.
+            msg("a-old", "old", now - 19 * day),
+        ];
+
+        let all = chat_threads(&messages, now, 10);
+        assert_eq!(all.total_threads, 3);
+        assert_eq!(all.threads.len(), 3);
+        // Oldest thread first (it sits at the top of the chat).
+        let ids: Vec<&str> = all.threads.iter().map(|t| t.root.id.as_str()).collect();
+        assert_eq!(ids, ["r1", "r2", "r3"]);
+        // Replies are attached to their root, oldest first.
+        let replies: Vec<&str> = all.threads[0].replies.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(replies, ["a1", "a2"]);
+        assert!(all.threads[1].replies.is_empty());
+        assert_eq!(all.threads[2].replies.len(), 1);
+        // r1 + 2 replies, r2, r3 + 1 reply
+        assert_eq!(all.shown_messages, 6);
+
+        // Cap: only the two newest threads stay, with their replies.
+        let capped = chat_threads(&messages, now, 2);
+        assert_eq!(capped.total_threads, 3);
+        let ids: Vec<&str> = capped.threads.iter().map(|t| t.root.id.as_str()).collect();
+        assert_eq!(ids, ["r2", "r3"]);
+        assert_eq!(capped.threads[1].replies[0].id, "b1");
+        assert_eq!(capped.shown_messages, 3);
+
+        // A reply whose root is missing never shows up as a thread of its own.
+        assert!(all.threads.iter().all(|t| t.root.id != "orphan" && t.root.id != "old"));
+    }
+
+    #[test]
+    fn chat_threads_boundary_and_ties_are_stable() {
+        let now = 1_800_000_000_000_i64;
+        let at_cutoff = now - CHAT_WINDOW_MS;
+        let just_too_old = at_cutoff - 1;
+        let messages = vec![
+            msg("too-old", "", just_too_old),
+            msg("edge", "", at_cutoff),
+            msg("tie-b", "", at_cutoff + 1_000),
+            msg("tie-a", "", at_cutoff + 1_000),
+            // Missing timestamp (0) is kept rather than silently vanishing.
+            msg("undated", "", 0),
+        ];
+        let threads = chat_threads(&messages, now, 50);
+        let ids: Vec<&str> = threads.threads.iter().map(|t| t.root.id.as_str()).collect();
+        // Missing dates sort first, then creation date, ties by id.
+        assert_eq!(ids, ["undated", "edge", "tie-a", "tie-b"]);
+        assert_eq!(threads.total_threads, 4);
+        assert!(chat_threads(&messages, now, 0).threads.is_empty());
+    }
+
+    #[test]
+    fn merge_chat_messages_adds_updates_and_ignores_duplicates() {
+        let mut local = vec![msg("r1", "", 1_000)];
+        let mut edited = msg("r1", "", 1_000);
+        edited.content = "edited".to_owned();
+        let changed = merge_chat_messages(
+            &mut local,
+            vec![
+                edited,
+                msg("r2", "", 2_000),
+                msg("r2", "", 2_000),
+                msg("", "", 3_000),
+            ],
+        );
+        assert!(changed);
+        assert_eq!(local.len(), 2);
+        assert_eq!(local[0].content, "edited");
+        assert_eq!(local[1].id, "r2");
+
+        // Same payload again: nothing changes.
+        let snapshot = local.clone();
+        let again = merge_chat_messages(&mut local, snapshot);
+        assert!(!again);
+        assert_eq!(local.len(), 2);
+    }
+
+    #[test]
+    fn chat_time_label_is_compact_and_handles_future_clock_skew() {
+        let now = 1_800_000_000_000_i64;
+        assert_eq!(chat_time_label(0, now), "");
+        assert_eq!(chat_time_label((now - 10_000) as u64, now), "just now");
+        assert_eq!(chat_time_label((now + 30_000) as u64, now), "just now");
+        assert_eq!(chat_time_label((now - 5 * 60_000) as u64, now), "5m ago");
+        assert_eq!(chat_time_label((now - 3 * 3_600_000) as u64, now), "3h ago");
+        assert_eq!(chat_time_label((now - 2 * 86_400_000) as u64, now), "2d ago");
+        let older = chat_time_label((now - 40 * 86_400_000) as u64, now);
+        assert!(!older.is_empty() && !older.ends_with("ago"), "older label: {older}");
     }
 }

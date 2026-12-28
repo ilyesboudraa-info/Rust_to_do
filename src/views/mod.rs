@@ -1,6 +1,7 @@
 //! Views and shared painting helpers.
 
 pub mod add_sound;
+pub mod fullscreen;
 pub mod group;
 pub mod settings;
 pub mod sidebar;

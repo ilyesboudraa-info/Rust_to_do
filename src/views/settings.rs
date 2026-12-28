@@ -9,9 +9,9 @@ use super::{HEADER_H, card, header, icon_text_centered, id, toggle, truncate};
 use crate::app::{FocusTodoApp, Tab};
 use crate::icons::{self, Icon};
 use crate::library::{self, SoundKind};
-use crate::model::{Mode, Settings};
+use crate::model::{Mode, Settings, FOCUS_MIN_MAX, LONG_MIN_MAX, SHORT_MIN_MAX};
 use crate::sound::{Alarm, Calm};
-use crate::theme::{self, Palette};
+use crate::theme::{self, FullscreenStyle, Palette};
 
 const PAD: f32 = 22.0;
 const ROW_H: f32 = 56.0;
@@ -82,22 +82,24 @@ fn section_head(p: &Painter, rect: Rect, pal: &Palette, title: &str, icon: Icon,
 
 fn timer_section(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent: Color32) {
     let width = ui.available_width();
-    let h = 20.0 + 30.0 + 8.0 + 5.0 * ROW_H + 10.0;
+    let h = 20.0 + 30.0 + 8.0 + 6.0 * ROW_H + 10.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     card(ui.painter(), rect, pal, 22);
     section_head(ui.painter(), rect, pal, "Timer", Icon::Timer, accent);
 
     let rows_top = rect.top() + 20.0 + 30.0 + 8.0;
     stepper_row(app, ui, row_rect(rect, rows_top, 0, ROW_H), pal, accent, "focus",
-        "Focus duration", "Length of each deep-work session", |s| &mut s.focus_min, 1, 120, "min", false);
+        "Focus duration", "Length of a countdown focus session", |s| &mut s.focus_min, 1, FOCUS_MIN_MAX, "min", false);
     stepper_row(app, ui, row_rect(rect, rows_top, 1, ROW_H), pal, accent, "short",
-        "Short break", "Quick rest between focus sessions", |s| &mut s.short_min, 1, 30, "min", true);
+        "Short break", "Quick rest between focus sessions", |s| &mut s.short_min, 1, SHORT_MIN_MAX, "min", true);
     stepper_row(app, ui, row_rect(rect, rows_top, 2, ROW_H), pal, accent, "long",
-        "Long break", "Longer rest after a full cycle", |s| &mut s.long_min, 1, 60, "min", true);
+        "Long break", "Longer rest after a full cycle", |s| &mut s.long_min, 1, LONG_MIN_MAX, "min", true);
     stepper_row(app, ui, row_rect(rect, rows_top, 3, ROW_H), pal, accent, "every",
         "Long break interval", "Focus sessions before a long break", |s| &mut s.long_every, 2, 8, "rounds", true);
     stepper_row(app, ui, row_rect(rect, rows_top, 4, ROW_H), pal, accent, "goal",
         "Daily goal", "Focus sessions you aim to finish each day", |s| &mut s.daily_goal, 1, 16, "sessions", true);
+    toggle_row(app, ui, row_rect(rect, rows_top, 5, ROW_H), pal, accent, "count_up",
+        "Count up focus", "Open-ended focus: counts up from 00:00 until you stop it. Breaks still count down.", |s| &mut s.count_up_focus, true);
 }
 
 fn row_rect(card_rect: Rect, rows_top: f32, index: usize, row_h: f32) -> Rect {
@@ -244,6 +246,7 @@ const SOUND_ITEM_H: f32 = 56.0;
 const SOUND_GAP: f32 = 8.0;
 const SOUND_LABEL_H: f32 = 24.0;
 const SOUND_HINT_H: f32 = 22.0;
+const SOUND_SUB_H: f32 = 30.0;
 const SOUND_ADD_H: f32 = 38.0;
 const TOOLS_ROW_H: f32 = 50.0;
 
@@ -325,13 +328,99 @@ fn card_from_custom(sound: &crate::library::CustomSound) -> SoundCard {
     }
 }
 
+fn alarm_card(alarm: Alarm) -> SoundCard {
+    SoundCard {
+        id: alarm.id().to_owned(),
+        name: alarm.name().to_owned(),
+        desc: alarm.desc().to_owned(),
+        tooltip: None,
+        custom: false,
+    }
+}
+
+fn calm_card(calm: Calm) -> SoundCard {
+    SoundCard {
+        id: calm.id().to_owned(),
+        name: calm.name().to_owned(),
+        desc: calm.desc().to_owned(),
+        tooltip: None,
+        custom: false,
+    }
+}
+
+/// Small caption above a group of sound cards (official Focus To-Do set or
+/// the Rust-To-Do classics and imported sounds).
+fn sound_caption(p: &Painter, x: f32, y: f32, text: &str, color: Color32) {
+    p.text(
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        text,
+        theme::font_semibold(11.5),
+        color,
+    );
+}
+
+/// Paints a group of sound cards in the two-column grid and records clicks.
+#[allow(clippy::too_many_arguments)]
+fn sound_cards(
+    ui: &mut Ui,
+    rect: Rect,
+    grid_top: f32,
+    col_w: f32,
+    gap: f32,
+    pal: &Palette,
+    accent: Color32,
+    kind: SoundKind,
+    cards: &[SoundCard],
+    selected: &str,
+    playing: Option<&str>,
+    idle_label: &str,
+    active_label: &str,
+    idle_icon: Icon,
+    active_icon: Icon,
+    events: &mut Vec<SoundEvent>,
+) {
+    for (i, card_data) in cards.iter().enumerate() {
+        let r = sound_item_rect(rect, grid_top, i, col_w, gap);
+        let clicks = sound_item(
+            ui,
+            r,
+            pal,
+            accent,
+            kind,
+            card_data,
+            card_data.id == selected,
+            playing == Some(card_data.id.as_str()),
+            idle_label,
+            active_label,
+            idle_icon,
+            active_icon,
+        );
+        if clicks.btn {
+            events.push(SoundEvent::Btn { id: card_data.id.clone(), kind });
+        } else if clicks.row {
+            events.push(SoundEvent::Row { id: card_data.id.clone(), kind });
+        }
+        if clicks.rename {
+            events.push(SoundEvent::Rename(card_data.id.clone()));
+        }
+        if clicks.delete {
+            events.push(SoundEvent::Delete(card_data.id.clone()));
+        }
+    }
+}
+
 fn sound_section(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent: Color32) {
     let width = ui.available_width();
     let inner_w = width - PAD * 2.0;
     let col_gap = 12.0;
     let col_w = (inner_w - col_gap) / 2.0;
-    let n_alarm = Alarm::ALL.len() + app.library.count(SoundKind::Alarm);
-    let n_calm = Calm::ALL.len() + app.library.count(SoundKind::Calm);
+    // Each picker shows the official Focus To-Do set first, then the
+    // Rust-To-Do classics followed by the user's imported sounds.
+    let n_off_alarm = Alarm::FOCUS_TODO.len();
+    let n_loc_alarm = Alarm::CLASSIC.len() + app.library.count(SoundKind::Alarm);
+    let n_off_calm = Calm::FOCUS_TODO.len();
+    let n_loc_calm = Calm::CLASSIC.len() + app.library.count(SoundKind::Calm);
     let head_h = 20.0 + 30.0 + 8.0;
     let toggles_h = 3.0 * BEHAVIOR_ROW_H;
 
@@ -343,8 +432,14 @@ fn sound_section(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent: Col
         .unwrap_or(0.0);
 
     let h = head_h + toggles_h + 14.0
-        + SOUND_LABEL_H + SOUND_HINT_H + sound_grid_h(n_alarm) + 8.0 + SOUND_ADD_H + 18.0
-        + SOUND_LABEL_H + SOUND_HINT_H + sound_grid_h(n_calm) + 8.0 + SOUND_ADD_H
+        + SOUND_LABEL_H + SOUND_HINT_H
+        + SOUND_SUB_H + sound_grid_h(n_off_alarm)
+        + SOUND_SUB_H + sound_grid_h(n_loc_alarm)
+        + 8.0 + SOUND_ADD_H + 18.0
+        + SOUND_LABEL_H + SOUND_HINT_H
+        + SOUND_SUB_H + sound_grid_h(n_off_calm)
+        + SOUND_SUB_H + sound_grid_h(n_loc_calm)
+        + 8.0 + SOUND_ADD_H
         + notice_h
         + 16.0 + TOOLS_ROW_H + 12.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
@@ -443,54 +538,74 @@ fn sound_section(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent: Col
     }
     y += SOUND_LABEL_H + SOUND_HINT_H;
     {
-        let mut cards: Vec<SoundCard> = Alarm::ALL
-            .into_iter()
-            .map(|alarm| SoundCard {
-                id: alarm.id().to_owned(),
-                name: alarm.name().to_owned(),
-                desc: alarm.desc().to_owned(),
-                tooltip: None,
-                custom: false,
-            })
-            .collect();
-        cards.extend(
+        let selected = app.data.settings.alarm_sound.clone();
+        let playing = app.audio.alarm_playing();
+
+        let official: Vec<SoundCard> = Alarm::FOCUS_TODO.into_iter().map(alarm_card).collect();
+        sound_caption(
+            ui.painter(),
+            rect.left() + PAD,
+            y + 18.0,
+            "Focus To-Do official ringtones",
+            accent,
+        );
+        y += SOUND_SUB_H;
+        sound_cards(
+            ui,
+            rect,
+            y,
+            col_w,
+            col_gap,
+            pal,
+            accent,
+            SoundKind::Alarm,
+            &official,
+            &selected,
+            playing.as_deref(),
+            "Listen",
+            "Stop",
+            Icon::Speaker,
+            Icon::Stop,
+            &mut events,
+        );
+        y += sound_grid_h(official.len());
+
+        let mut local: Vec<SoundCard> = Alarm::CLASSIC.into_iter().map(alarm_card).collect();
+        local.extend(
             app.library
                 .by_kind(SoundKind::Alarm)
                 .into_iter()
                 .map(card_from_custom),
         );
-        let selected = app.data.settings.alarm_sound.clone();
-        let playing = app.audio.alarm_playing();
-        for (i, card_data) in cards.iter().enumerate() {
-            let r = sound_item_rect(rect, y, i, col_w, col_gap);
-            let clicks = sound_item(
-                ui,
-                r,
-                pal,
-                accent,
-                SoundKind::Alarm,
-                card_data,
-                card_data.id == selected,
-                playing.as_deref() == Some(card_data.id.as_str()),
-                "Listen",
-                "Stop",
-                Icon::Speaker,
-                Icon::Stop,
-            );
-            if clicks.btn {
-                events.push(SoundEvent::Btn { id: card_data.id.clone(), kind: SoundKind::Alarm });
-            } else if clicks.row {
-                events.push(SoundEvent::Row { id: card_data.id.clone(), kind: SoundKind::Alarm });
-            }
-            if clicks.rename {
-                events.push(SoundEvent::Rename(card_data.id.clone()));
-            }
-            if clicks.delete {
-                events.push(SoundEvent::Delete(card_data.id.clone()));
-            }
-        }
+        sound_caption(
+            ui.painter(),
+            rect.left() + PAD,
+            y + 18.0,
+            "Rust-To-Do classics & imported",
+            muted,
+        );
+        y += SOUND_SUB_H;
+        sound_cards(
+            ui,
+            rect,
+            y,
+            col_w,
+            col_gap,
+            pal,
+            accent,
+            SoundKind::Alarm,
+            &local,
+            &selected,
+            playing.as_deref(),
+            "Listen",
+            "Stop",
+            Icon::Speaker,
+            Icon::Stop,
+            &mut events,
+        );
+        y += sound_grid_h(local.len());
     }
-    y += sound_grid_h(n_alarm) + 8.0;
+    y += 8.0;
     if sound_add_button(
         ui,
         Rect::from_min_size(pos2(rect.left() + PAD, y), vec2(inner_w, SOUND_ADD_H)),
@@ -537,54 +652,74 @@ fn sound_section(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent: Col
     }
     y += SOUND_LABEL_H + SOUND_HINT_H;
     {
-        let mut cards: Vec<SoundCard> = Calm::ALL
-            .into_iter()
-            .map(|calm| SoundCard {
-                id: calm.id().to_owned(),
-                name: calm.name().to_owned(),
-                desc: calm.desc().to_owned(),
-                tooltip: None,
-                custom: false,
-            })
-            .collect();
-        cards.extend(
+        let selected = app.data.settings.calm_sound.clone();
+        let playing = app.audio.calm_playing();
+
+        let official: Vec<SoundCard> = Calm::FOCUS_TODO.into_iter().map(calm_card).collect();
+        sound_caption(
+            ui.painter(),
+            rect.left() + PAD,
+            y + 18.0,
+            "Focus To-Do official calm loops",
+            accent,
+        );
+        y += SOUND_SUB_H;
+        sound_cards(
+            ui,
+            rect,
+            y,
+            col_w,
+            col_gap,
+            pal,
+            accent,
+            SoundKind::Calm,
+            &official,
+            &selected,
+            playing.as_deref(),
+            "Play",
+            "Stop",
+            Icon::Play,
+            Icon::Stop,
+            &mut events,
+        );
+        y += sound_grid_h(official.len());
+
+        let mut local: Vec<SoundCard> = Calm::CLASSIC.into_iter().map(calm_card).collect();
+        local.extend(
             app.library
                 .by_kind(SoundKind::Calm)
                 .into_iter()
                 .map(card_from_custom),
         );
-        let selected = app.data.settings.calm_sound.clone();
-        let playing = app.audio.calm_playing();
-        for (i, card_data) in cards.iter().enumerate() {
-            let r = sound_item_rect(rect, y, i, col_w, col_gap);
-            let clicks = sound_item(
-                ui,
-                r,
-                pal,
-                accent,
-                SoundKind::Calm,
-                card_data,
-                card_data.id == selected,
-                playing.as_deref() == Some(card_data.id.as_str()),
-                "Play",
-                "Stop",
-                Icon::Play,
-                Icon::Stop,
-            );
-            if clicks.btn {
-                events.push(SoundEvent::Btn { id: card_data.id.clone(), kind: SoundKind::Calm });
-            } else if clicks.row {
-                events.push(SoundEvent::Row { id: card_data.id.clone(), kind: SoundKind::Calm });
-            }
-            if clicks.rename {
-                events.push(SoundEvent::Rename(card_data.id.clone()));
-            }
-            if clicks.delete {
-                events.push(SoundEvent::Delete(card_data.id.clone()));
-            }
-        }
+        sound_caption(
+            ui.painter(),
+            rect.left() + PAD,
+            y + 18.0,
+            "Rust-To-Do classics & imported",
+            muted,
+        );
+        y += SOUND_SUB_H;
+        sound_cards(
+            ui,
+            rect,
+            y,
+            col_w,
+            col_gap,
+            pal,
+            accent,
+            SoundKind::Calm,
+            &local,
+            &selected,
+            playing.as_deref(),
+            "Play",
+            "Stop",
+            Icon::Play,
+            Icon::Stop,
+            &mut events,
+        );
+        y += sound_grid_h(local.len());
     }
-    y += sound_grid_h(n_calm) + 8.0;
+    y += 8.0;
     if sound_add_button(
         ui,
         Rect::from_min_size(pos2(rect.left() + PAD, y), vec2(inner_w, SOUND_ADD_H)),
@@ -1062,12 +1197,13 @@ fn volume_row(app: &mut FocusTodoApp, ui: &mut Ui, row: Rect, pal: &Palette, acc
 fn appearance_section(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent: Color32) {
     let width = ui.available_width();
     let row_h = 66.0;
-    let h = 20.0 + 30.0 + 8.0 + row_h + 10.0;
+    let h = 20.0 + 30.0 + 8.0 + 3.0 * row_h + 10.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     card(ui.painter(), rect, pal, 22);
     section_head(ui.painter(), rect, pal, "Appearance", Icon::Sun, accent);
 
-    let row = row_rect(rect, rect.top() + 20.0 + 30.0 + 8.0, 0, row_h);
+    let rows_top = rect.top() + 20.0 + 30.0 + 8.0;
+    let row = row_rect(rect, rows_top, 0, row_h);
     let p = ui.painter().clone();
     p.text(
         pos2(row.left() + PAD, row.center().y - 9.0),
@@ -1139,6 +1275,98 @@ fn appearance_section(app: &mut FocusTodoApp, ui: &mut Ui, pal: &Palette, accent
             app.mark_dirty();
         }
     }
+
+    // ----- Fullscreen display style (six styles, 2 x 3 grid) ---------------
+    let row2 = row_rect(rect, rows_top, 1, row_h);
+    p.hline(
+        (row2.left() + PAD)..=(row2.right() - PAD),
+        row2.top(),
+        Stroke::new(1.0, pal.border),
+    );
+    let fs_w = 300.0;
+    let fs_h = 60.0;
+    let current = app.data.settings.fullscreen_style();
+    p.text(
+        pos2(row2.left() + PAD, row2.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        "Fullscreen display",
+        theme::font_semibold(14.5),
+        pal.text,
+    );
+    let hint_font = theme::font_regular(12.0);
+    p.text(
+        pos2(row2.left() + PAD, row2.center().y + 10.0),
+        Align2::LEFT_CENTER,
+        truncate(&p, current.desc(), hint_font.clone(), row2.width() - PAD * 2.0 - fs_w - 16.0),
+        hint_font,
+        pal.text_secondary,
+    );
+
+    let fs_seg = Rect::from_min_size(
+        pos2(row2.right() - PAD - fs_w, row2.center().y - fs_h / 2.0),
+        vec2(fs_w, fs_h),
+    );
+    p.rect_filled(fs_seg, CornerRadius::same(12), pal.card_alt);
+    p.rect_stroke(
+        fs_seg,
+        CornerRadius::same(12),
+        Stroke::new(1.0, pal.border),
+        StrokeKind::Inside,
+    );
+    let cols = 3usize;
+    let gap = 4.0;
+    let inner_pad = 3.0;
+    let grid_rows = FullscreenStyle::ALL.len().div_ceil(cols);
+    let opt_w = (fs_w - 2.0 * inner_pad - gap * (cols as f32 - 1.0)) / cols as f32;
+    let opt_h = (fs_h - 2.0 * inner_pad - gap * (grid_rows as f32 - 1.0)) / grid_rows as f32;
+    for (i, style) in FullscreenStyle::ALL.iter().enumerate() {
+        let r = Rect::from_min_size(
+            pos2(
+                fs_seg.left() + inner_pad + (i % cols) as f32 * (opt_w + gap),
+                fs_seg.top() + inner_pad + (i / cols) as f32 * (opt_h + gap),
+            ),
+            vec2(opt_w, opt_h),
+        );
+        let resp = ui
+            .interact(r, id(("fs_style_seg", i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(style.desc());
+        let selected = current == *style;
+        let hov = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("h"), resp.hovered() && !selected, 0.1);
+        let bg = if selected {
+            accent
+        } else {
+            theme::mix(pal.card_alt, pal.text, 0.07 * hov)
+        };
+        if selected || hov > 0.01 {
+            p.rect_filled(r, CornerRadius::same(8), bg);
+        }
+        let fg = if selected {
+            Color32::WHITE
+        } else {
+            theme::mix(pal.text_secondary, pal.text, hov)
+        };
+        p.text(r.center(), Align2::CENTER_CENTER, style.label(), theme::font_semibold(12.0), fg);
+        if resp.clicked() && !selected {
+            app.set_fullscreen_style(*style);
+        }
+    }
+
+    // ----- Auto-hide the fullscreen controls during a session ---------------
+    toggle_row(
+        app,
+        ui,
+        row_rect(rect, rows_top, 2, row_h),
+        pal,
+        accent,
+        "fs_autohide",
+        "Hide controls while running",
+        "Fullscreen buttons fade out during a session — move the mouse to show them",
+        |s| &mut s.fullscreen_autohide,
+        true,
+    );
 }
 
 // ---------------------------------------------------------------------------

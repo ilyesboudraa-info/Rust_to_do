@@ -1,8 +1,12 @@
 //! Session-end ringtones, calm looping sounds and the audio playback engine
 //! (rodio/cpal).
 //!
-//! - Every ringtone and the Singing Bowl / Dream Pad calm loops are synthesised
-//!   in pure Rust the first time they are played.
+//! - The real Focus To-Do ringtones (Timer, Bell1, Beeps, ...) and calm loops
+//!   (Tic-tac, Countdown, Cafe, Rain, ...) are the official app's own audio
+//!   files, transcoded to mono OGG Vorbis and embedded in the executable
+//!   (`assets/sounds/focustodo/`, see `assets/sounds/README.md`).
+//! - The six classic ringtones and the Singing Bowl / Dream Pad calm loops are
+//!   synthesised in pure Rust the first time they are played.
 //! - The Rain, Ocean Waves, Forest Brook and Brown Noise calm loops are short
 //!   excerpts of real recordings embedded in the executable as OGG Vorbis
 //!   (`assets/sounds/`, see `assets/sounds/README.md` for the sources).
@@ -32,14 +36,48 @@ const SR: f32 = SAMPLE_RATE as f32;
 // ---------------------------------------------------------------------------
 
 /// Session-end ringtones.
+///
+/// The classic six (`CLASSIC`) are synthesised in Rust and keep their original
+/// ids (`chime`, `bell`, ...) so existing saved settings stay valid. The `Ft*`
+/// variants (`FOCUS_TODO`) are the real ringtones shipped with the official
+/// Focus To-Do app (ids `alm_*`), embedded from `assets/sounds/focustodo/`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Alarm {
+    // Synthesised classics.
     Chime,
     Bell,
     Digital,
     Marimba,
     Harp,
     Gong,
+    // Official Focus To-Do ringtones.
+    FtTimer,
+    FtBell1,
+    FtBell2,
+    FtBeeps,
+    FtBicycleBell,
+    FtToyNoisemakerHonk,
+    FtClownHorn,
+    FtDrumCymbalCrash,
+    FtWindChimes,
+    FtAlarmBeep,
+    FtCarHorn,
+    FtMusic1,
+    FtMusic2,
+    FtPianoMusic,
+    FtPartyHorn,
+    FtRingTone,
+    FtBirdcall,
+    FtCockCrow,
+    FtCuckoo,
+    FtFanfare,
+    FtMusic3,
+    FtPercussion,
+    FtSatellite,
+    FtSchoolBell,
+    FtVictory,
+    FtWhistle,
+    FtWindUp,
 }
 
 impl Default for Alarm {
@@ -49,13 +87,82 @@ impl Default for Alarm {
 }
 
 impl Alarm {
-    pub const ALL: [Alarm; 6] = [
+    /// Synthesised ringtones (available since the first release).
+    pub const CLASSIC: [Alarm; 6] = [
         Alarm::Chime,
         Alarm::Bell,
         Alarm::Digital,
         Alarm::Marimba,
         Alarm::Harp,
         Alarm::Gong,
+    ];
+
+    /// Real Focus To-Do ringtones, in the official app's order.
+    pub const FOCUS_TODO: [Alarm; 27] = [
+        Alarm::FtTimer,
+        Alarm::FtBell1,
+        Alarm::FtBell2,
+        Alarm::FtBeeps,
+        Alarm::FtBicycleBell,
+        Alarm::FtToyNoisemakerHonk,
+        Alarm::FtClownHorn,
+        Alarm::FtDrumCymbalCrash,
+        Alarm::FtWindChimes,
+        Alarm::FtAlarmBeep,
+        Alarm::FtCarHorn,
+        Alarm::FtMusic1,
+        Alarm::FtMusic2,
+        Alarm::FtPianoMusic,
+        Alarm::FtPartyHorn,
+        Alarm::FtRingTone,
+        Alarm::FtBirdcall,
+        Alarm::FtCockCrow,
+        Alarm::FtCuckoo,
+        Alarm::FtFanfare,
+        Alarm::FtMusic3,
+        Alarm::FtPercussion,
+        Alarm::FtSatellite,
+        Alarm::FtSchoolBell,
+        Alarm::FtVictory,
+        Alarm::FtWhistle,
+        Alarm::FtWindUp,
+    ];
+
+    /// Every built-in ringtone: classics first, then the official Focus To-Do set.
+    pub const ALL: [Alarm; 33] = [
+        Alarm::Chime,
+        Alarm::Bell,
+        Alarm::Digital,
+        Alarm::Marimba,
+        Alarm::Harp,
+        Alarm::Gong,
+        Alarm::FtTimer,
+        Alarm::FtBell1,
+        Alarm::FtBell2,
+        Alarm::FtBeeps,
+        Alarm::FtBicycleBell,
+        Alarm::FtToyNoisemakerHonk,
+        Alarm::FtClownHorn,
+        Alarm::FtDrumCymbalCrash,
+        Alarm::FtWindChimes,
+        Alarm::FtAlarmBeep,
+        Alarm::FtCarHorn,
+        Alarm::FtMusic1,
+        Alarm::FtMusic2,
+        Alarm::FtPianoMusic,
+        Alarm::FtPartyHorn,
+        Alarm::FtRingTone,
+        Alarm::FtBirdcall,
+        Alarm::FtCockCrow,
+        Alarm::FtCuckoo,
+        Alarm::FtFanfare,
+        Alarm::FtMusic3,
+        Alarm::FtPercussion,
+        Alarm::FtSatellite,
+        Alarm::FtSchoolBell,
+        Alarm::FtVictory,
+        Alarm::FtWhistle,
+        Alarm::FtWindUp,
     ];
 
     pub fn id(self) -> &'static str {
@@ -66,6 +173,33 @@ impl Alarm {
             Alarm::Marimba => "marimba",
             Alarm::Harp => "harp",
             Alarm::Gong => "gong",
+            Alarm::FtTimer => "alm_timer",
+            Alarm::FtBell1 => "alm_bell1",
+            Alarm::FtBell2 => "alm_bell2",
+            Alarm::FtBeeps => "alm_beeps",
+            Alarm::FtBicycleBell => "alm_bicyclebell",
+            Alarm::FtToyNoisemakerHonk => "alm_toynoisemakerhonk",
+            Alarm::FtClownHorn => "alm_clownhorn",
+            Alarm::FtDrumCymbalCrash => "alm_drumcymbalcrash",
+            Alarm::FtWindChimes => "alm_windchimes",
+            Alarm::FtAlarmBeep => "alm_alarmbeep",
+            Alarm::FtCarHorn => "alm_carhorn",
+            Alarm::FtMusic1 => "alm_music1",
+            Alarm::FtMusic2 => "alm_music2",
+            Alarm::FtPianoMusic => "alm_pianomusic",
+            Alarm::FtPartyHorn => "alm_partyhorn",
+            Alarm::FtRingTone => "alm_ringtone",
+            Alarm::FtBirdcall => "alm_birdcall",
+            Alarm::FtCockCrow => "alm_cockcrow",
+            Alarm::FtCuckoo => "alm_cuckoo",
+            Alarm::FtFanfare => "alm_fanfare",
+            Alarm::FtMusic3 => "alm_music3",
+            Alarm::FtPercussion => "alm_percussion",
+            Alarm::FtSatellite => "alm_satellite",
+            Alarm::FtSchoolBell => "alm_schoolbell",
+            Alarm::FtVictory => "alm_victory",
+            Alarm::FtWhistle => "alm_whistle",
+            Alarm::FtWindUp => "alm_windup",
         }
     }
 
@@ -81,6 +215,7 @@ impl Alarm {
             Alarm::Marimba => "Marimba",
             Alarm::Harp => "Harp",
             Alarm::Gong => "Gong",
+            _ => official_alarm_asset(self.id()).map_or("Focus To-Do ringtone", |a| a.name),
         }
     }
 
@@ -92,6 +227,7 @@ impl Alarm {
             Alarm::Marimba => "Warm wooden mallet notes",
             Alarm::Harp => "Sparkling plucked harp glissando",
             Alarm::Gong => "Deep, slowly blooming gong",
+            _ => official_alarm_asset(self.id()).map_or("Official Focus To-Do sound", |a| a.desc),
         }
     }
 
@@ -102,14 +238,35 @@ impl Alarm {
 }
 
 /// Calm sounds for concentration, played as seamless loops.
+///
+/// `CLASSIC` holds the original synthesised loops and recorded excerpts; the
+/// `Ft*` variants (`FOCUS_TODO`) are the real background loops of the official
+/// Focus To-Do app (ids `bgm_*`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Calm {
+    // Synthesised loops and recorded excerpts.
     Rain,
     Ocean,
     Brook,
     Bowl,
     Pad,
     Brown,
+    // Official Focus To-Do calm loops.
+    FtTicking,
+    FtFastTicking,
+    FtWindWithCrickets,
+    FtClassroom,
+    FtWilderness,
+    FtStream,
+    FtOceanShore,
+    FtRain,
+    FtCofficeShop,
+    FtFireBurning,
+    FtLibrary,
+    FtWindThroughTrees,
+    FtFrogs,
+    FtBrownNoise,
+    FtMetronome,
 }
 
 impl Default for Calm {
@@ -119,13 +276,58 @@ impl Default for Calm {
 }
 
 impl Calm {
-    pub const ALL: [Calm; 6] = [
+    /// Synthesised / recorded loops (available since the first release).
+    pub const CLASSIC: [Calm; 6] = [
         Calm::Rain,
         Calm::Ocean,
         Calm::Brook,
         Calm::Bowl,
         Calm::Pad,
         Calm::Brown,
+    ];
+
+    /// Real Focus To-Do calm loops, in the official app's order.
+    pub const FOCUS_TODO: [Calm; 15] = [
+        Calm::FtTicking,
+        Calm::FtFastTicking,
+        Calm::FtWindWithCrickets,
+        Calm::FtClassroom,
+        Calm::FtWilderness,
+        Calm::FtStream,
+        Calm::FtOceanShore,
+        Calm::FtRain,
+        Calm::FtCofficeShop,
+        Calm::FtFireBurning,
+        Calm::FtLibrary,
+        Calm::FtWindThroughTrees,
+        Calm::FtFrogs,
+        Calm::FtBrownNoise,
+        Calm::FtMetronome,
+    ];
+
+    /// Every built-in calm sound: classics first, then the official Focus To-Do set.
+    pub const ALL: [Calm; 21] = [
+        Calm::Rain,
+        Calm::Ocean,
+        Calm::Brook,
+        Calm::Bowl,
+        Calm::Pad,
+        Calm::Brown,
+        Calm::FtTicking,
+        Calm::FtFastTicking,
+        Calm::FtWindWithCrickets,
+        Calm::FtClassroom,
+        Calm::FtWilderness,
+        Calm::FtStream,
+        Calm::FtOceanShore,
+        Calm::FtRain,
+        Calm::FtCofficeShop,
+        Calm::FtFireBurning,
+        Calm::FtLibrary,
+        Calm::FtWindThroughTrees,
+        Calm::FtFrogs,
+        Calm::FtBrownNoise,
+        Calm::FtMetronome,
     ];
 
     pub fn id(self) -> &'static str {
@@ -136,6 +338,21 @@ impl Calm {
             Calm::Bowl => "bowl",
             Calm::Pad => "pad",
             Calm::Brown => "brown",
+            Calm::FtTicking => "bgm_ticking",
+            Calm::FtFastTicking => "bgm_fastticking",
+            Calm::FtWindWithCrickets => "bgm_windwithcrickets",
+            Calm::FtClassroom => "bgm_classroom",
+            Calm::FtWilderness => "bgm_wilderness",
+            Calm::FtStream => "bgm_stream",
+            Calm::FtOceanShore => "bgm_oceanshore",
+            Calm::FtRain => "bgm_rain",
+            Calm::FtCofficeShop => "bgm_cofficeshop",
+            Calm::FtFireBurning => "bgm_fireburning",
+            Calm::FtLibrary => "bgm_library",
+            Calm::FtWindThroughTrees => "bgm_windthroughtrees",
+            Calm::FtFrogs => "bgm_frogs",
+            Calm::FtBrownNoise => "bgm_brownnoise",
+            Calm::FtMetronome => "bgm_metronome",
         }
     }
 
@@ -151,6 +368,7 @@ impl Calm {
             Calm::Bowl => "Singing Bowl",
             Calm::Pad => "Dream Pad",
             Calm::Brown => "Brown Noise",
+            _ => official_calm_asset(self.id()).map_or("Focus To-Do calm loop", |a| a.name),
         }
     }
 
@@ -162,6 +380,7 @@ impl Calm {
             Calm::Bowl => "Warm, slowly beating singing bowl",
             Calm::Pad => "Evolving ambient chord pad",
             Calm::Brown => "Deep warm noise that smooths edges",
+            _ => official_calm_asset(self.id()).map_or("Official Focus To-Do sound", |a| a.desc),
         }
     }
 
@@ -187,6 +406,127 @@ fn cached(kind: &str, id: &str, make: impl FnOnce() -> Vec<f32>) -> Arc<Vec<f32>
     made
 }
 
+/// One official Focus To-Do sound: its stable id, the name shown in the
+/// official app, a short description and the embedded OGG Vorbis audio.
+struct OfficialSound {
+    id: &'static str,
+    name: &'static str,
+    desc: &'static str,
+    bytes: &'static [u8],
+}
+
+/// Real ringtones from Focus To-Do's official Chrome extension (v7.2.0,
+/// `WebContent/audio/alm_*.mp3`), transcoded to mono 44.1 kHz OGG Vorbis.
+/// Names are the official English strings; durations are the clip lengths.
+const OFFICIAL_ALARMS: [OfficialSound; 27] = [
+    OfficialSound { id: "alm_timer", name: "Timer", desc: "Focus To-Do ringtone - 4.7 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_timer.ogg") },
+    OfficialSound { id: "alm_bell1", name: "Bell1", desc: "Focus To-Do ringtone - 1.2 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_bell1.ogg") },
+    OfficialSound { id: "alm_bell2", name: "Bell2", desc: "Focus To-Do ringtone - 1.4 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_bell2.ogg") },
+    OfficialSound { id: "alm_beeps", name: "Beeps", desc: "Focus To-Do ringtone - 1.3 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_beeps.ogg") },
+    OfficialSound { id: "alm_bicyclebell", name: "Bicycle Bell", desc: "Focus To-Do ringtone - 5.6 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_bicyclebell.ogg") },
+    OfficialSound { id: "alm_toynoisemakerhonk", name: "Toy Noisemaker Honk", desc: "Focus To-Do ringtone - 1.2 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_toynoisemakerhonk.ogg") },
+    OfficialSound { id: "alm_clownhorn", name: "Clown Horn", desc: "Focus To-Do ringtone - 2.4 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_clownhorn.ogg") },
+    OfficialSound { id: "alm_drumcymbalcrash", name: "Drum Cymbal Crash", desc: "Focus To-Do ringtone - 4.5 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_drumcymbalcrash.ogg") },
+    OfficialSound { id: "alm_windchimes", name: "Wind Chimes", desc: "Focus To-Do ringtone - 3.5 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_windchimes.ogg") },
+    OfficialSound { id: "alm_alarmbeep", name: "Alarm Beep", desc: "Focus To-Do ringtone - 1.5 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_alarmbeep.ogg") },
+    OfficialSound { id: "alm_carhorn", name: "Klaxon", desc: "Focus To-Do ringtone - 0.6 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_carhorn.ogg") },
+    OfficialSound { id: "alm_music1", name: "Musical1", desc: "Focus To-Do ringtone - 1.4 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_music1.ogg") },
+    OfficialSound { id: "alm_music2", name: "Musical2", desc: "Focus To-Do ringtone - 2.7 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_music2.ogg") },
+    OfficialSound { id: "alm_pianomusic", name: "Piano Music", desc: "Focus To-Do ringtone - 3.2 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_pianomusic.ogg") },
+    OfficialSound { id: "alm_partyhorn", name: "Party Horn", desc: "Focus To-Do ringtone - 2.4 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_partyhorn.ogg") },
+    OfficialSound { id: "alm_ringtone", name: "Ring Tone", desc: "Focus To-Do ringtone - 2.1 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_ringtone.ogg") },
+    OfficialSound { id: "alm_birdcall", name: "Birdcall", desc: "Focus To-Do ringtone - 1.7 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_birdcall.ogg") },
+    OfficialSound { id: "alm_cockcrow", name: "Cock", desc: "Focus To-Do ringtone - 3.0 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_cockcrow.ogg") },
+    OfficialSound { id: "alm_cuckoo", name: "Cuckoo", desc: "Focus To-Do ringtone - 3.5 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_cuckoo.ogg") },
+    OfficialSound { id: "alm_fanfare", name: "Victory Trumpets", desc: "Focus To-Do ringtone - 8.1 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_fanfare.ogg") },
+    OfficialSound { id: "alm_music3", name: "Musical3", desc: "Focus To-Do ringtone - 0.7 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_music3.ogg") },
+    OfficialSound { id: "alm_percussion", name: "Percussion Instrument", desc: "Focus To-Do ringtone - 3.5 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_percussion.ogg") },
+    OfficialSound { id: "alm_satellite", name: "Satellite", desc: "Focus To-Do ringtone - 3.0 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_satellite.ogg") },
+    OfficialSound { id: "alm_schoolbell", name: "School Bell", desc: "Focus To-Do ringtone - 3.7 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_schoolbell.ogg") },
+    OfficialSound { id: "alm_victory", name: "Triumph", desc: "Focus To-Do ringtone - 3.4 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_victory.ogg") },
+    OfficialSound { id: "alm_whistle", name: "Whistle", desc: "Focus To-Do ringtone - 0.5 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_whistle.ogg") },
+    OfficialSound { id: "alm_windup", name: "Winding Up a Clock", desc: "Focus To-Do ringtone - 1.1 s", bytes: include_bytes!("../assets/sounds/focustodo/alm_windup.ogg") },
+];
+
+/// Real calm loops from Focus To-Do's official Chrome extension (v7.2.0,
+/// `WebContent/audio/bgm_*.m4a`), transcoded to mono 44.1 kHz OGG Vorbis.
+/// `bgm_Mute` ("None") is not a sound and has no asset.
+const OFFICIAL_CALMS: [OfficialSound; 15] = [
+    OfficialSound { id: "bgm_ticking", name: "Tic-tac", desc: "Focus To-Do loop - 0:09", bytes: include_bytes!("../assets/sounds/focustodo/bgm_ticking.ogg") },
+    OfficialSound { id: "bgm_fastticking", name: "Countdown", desc: "Focus To-Do loop - 0:26", bytes: include_bytes!("../assets/sounds/focustodo/bgm_fastticking.ogg") },
+    OfficialSound { id: "bgm_windwithcrickets", name: "Wind With Crickets", desc: "Focus To-Do loop - 2:00", bytes: include_bytes!("../assets/sounds/focustodo/bgm_windwithcrickets.ogg") },
+    OfficialSound { id: "bgm_classroom", name: "Class Room", desc: "Focus To-Do loop - 3:54", bytes: include_bytes!("../assets/sounds/focustodo/bgm_classroom.ogg") },
+    OfficialSound { id: "bgm_wilderness", name: "Wilderness", desc: "Focus To-Do loop - 1:25", bytes: include_bytes!("../assets/sounds/focustodo/bgm_wilderness.ogg") },
+    OfficialSound { id: "bgm_stream", name: "Stream", desc: "Focus To-Do loop - 1:24", bytes: include_bytes!("../assets/sounds/focustodo/bgm_stream.ogg") },
+    OfficialSound { id: "bgm_oceanshore", name: "Ocean Shore", desc: "Focus To-Do loop - 1:28", bytes: include_bytes!("../assets/sounds/focustodo/bgm_oceanshore.ogg") },
+    OfficialSound { id: "bgm_rain", name: "Rain", desc: "Focus To-Do loop - 3:02", bytes: include_bytes!("../assets/sounds/focustodo/bgm_rain.ogg") },
+    OfficialSound { id: "bgm_cofficeshop", name: "Cafe", desc: "Focus To-Do loop - 5:22", bytes: include_bytes!("../assets/sounds/focustodo/bgm_cofficeshop.ogg") },
+    OfficialSound { id: "bgm_fireburning", name: "Bonfire", desc: "Focus To-Do loop - 1:34", bytes: include_bytes!("../assets/sounds/focustodo/bgm_fireburning.ogg") },
+    OfficialSound { id: "bgm_library", name: "Library", desc: "Focus To-Do loop - 2:06", bytes: include_bytes!("../assets/sounds/focustodo/bgm_library.ogg") },
+    OfficialSound { id: "bgm_windthroughtrees", name: "Wind", desc: "Focus To-Do loop - 0:24", bytes: include_bytes!("../assets/sounds/focustodo/bgm_windthroughtrees.ogg") },
+    OfficialSound { id: "bgm_frogs", name: "Frogs At Night", desc: "Focus To-Do loop - 2:15", bytes: include_bytes!("../assets/sounds/focustodo/bgm_frogs.ogg") },
+    OfficialSound { id: "bgm_brownnoise", name: "Brown Noise", desc: "Focus To-Do loop - 1:13", bytes: include_bytes!("../assets/sounds/focustodo/bgm_brownnoise.ogg") },
+    OfficialSound { id: "bgm_metronome", name: "Metronome", desc: "Focus To-Do loop - 0:23", bytes: include_bytes!("../assets/sounds/focustodo/bgm_metronome.ogg") },
+];
+
+fn official_alarm_asset(id: &str) -> Option<&'static OfficialSound> {
+    OFFICIAL_ALARMS.iter().find(|s| s.id == id)
+}
+
+fn official_calm_asset(id: &str) -> Option<&'static OfficialSound> {
+    OFFICIAL_CALMS.iter().find(|s| s.id == id)
+}
+
+/// Prepares an official Focus To-Do ringtone: decoded to mono 44.1 kHz,
+/// peak-matched to the classic ringtones, with short silent edges so playback
+/// never clicks. The full clip plays once, exactly as in Focus To-Do.
+fn official_alarm(asset: Option<&'static OfficialSound>) -> Vec<f32> {
+    let Some(asset) = asset else {
+        return vec![0.0; SAMPLE_RATE as usize];
+    };
+    let mut samples = decode_ogg(asset.bytes);
+    if samples.is_empty() {
+        eprintln!("Rust-To-Do: could not decode embedded ringtone {}", asset.id);
+        return vec![0.0; SAMPLE_RATE as usize];
+    }
+    fade_edges(&mut samples, 0.003, 0.020);
+    normalize_peak(&mut samples, 0.82);
+    samples
+}
+
+/// Prepares an official Focus To-Do calm loop. The official app loops these
+/// files as-is; most loop cleanly, and for the few ambience tracks whose loop
+/// point jumps more than a normal sample step a short equal-power crossfade
+/// (0.25 s) smooths the seam. Levels are matched to the other calm sounds.
+fn official_calm(asset: Option<&'static OfficialSound>) -> Vec<f32> {
+    let Some(asset) = asset else {
+        return vec![0.0; 5 * SAMPLE_RATE as usize];
+    };
+    let mut samples = decode_ogg(asset.bytes);
+    if samples.is_empty() {
+        eprintln!("Rust-To-Do: could not decode embedded calm sound {}", asset.id);
+        return vec![0.0; 5 * SAMPLE_RATE as usize];
+    }
+    let xf = (0.25 * SR) as usize;
+    if samples.len() > xf * 3 {
+        let len = samples.len();
+        let mid = len / 2;
+        let n = 44_100.min(len - mid - 1);
+        if n > 0 {
+            let mean_step = (mid..mid + n)
+                .map(|i| (samples[i + 1] - samples[i]).abs())
+                .sum::<f32>()
+                / n as f32;
+            let seam = (samples[0] - samples[len - 1]).abs();
+            if seam > mean_step * 2.5 + 0.002 {
+                samples = crossfade_loop(samples, len - xf, xf);
+            }
+        }
+    }
+    normalize_rms_soft(&mut samples, 0.09, 0.80);
+    samples
+}
+
 fn synth_alarm(alarm: Alarm) -> Vec<f32> {
     match alarm {
         Alarm::Chime => chime(),
@@ -195,6 +535,7 @@ fn synth_alarm(alarm: Alarm) -> Vec<f32> {
         Alarm::Marimba => marimba(),
         Alarm::Harp => harp(),
         Alarm::Gong => gong(),
+        _ => official_alarm(official_alarm_asset(alarm.id())),
     }
 }
 
@@ -214,6 +555,7 @@ fn synth_calm(calm: Calm) -> Vec<f32> {
         Calm::Brown => recording(BROWN_OGG, 4.0),
         Calm::Bowl => bowl(),
         Calm::Pad => pad(),
+        _ => official_calm(official_calm_asset(calm.id())),
     }
 }
 
@@ -1034,29 +1376,81 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), Calm::ALL.len());
+
+        // ALL is exactly CLASSIC followed by the Focus To-Do set.
+        let joined: Vec<Alarm> = Alarm::CLASSIC.into_iter().chain(Alarm::FOCUS_TODO).collect();
+        assert_eq!(joined, Alarm::ALL.to_vec());
+        let joined: Vec<Calm> = Calm::CLASSIC.into_iter().chain(Calm::FOCUS_TODO).collect();
+        assert_eq!(joined, Calm::ALL.to_vec());
+        assert_eq!(Alarm::CLASSIC.len(), 6);
+        assert_eq!(Calm::CLASSIC.len(), 6);
+        assert_eq!(Alarm::FOCUS_TODO.len(), 27);
+        assert_eq!(Calm::FOCUS_TODO.len(), 15);
+        // The classic ids the app has always used stay unchanged.
+        for (a, id) in Alarm::CLASSIC.iter().zip(["chime", "bell", "digital", "marimba", "harp", "gong"]) {
+            assert_eq!(a.id(), id);
+        }
+        for (c, id) in Calm::CLASSIC.iter().zip(["rain", "ocean", "brook", "bowl", "pad", "brown"]) {
+            assert_eq!(c.id(), id);
+        }
+    }
+
+    #[test]
+    fn official_assets_match_catalog() {
+        assert_eq!(OFFICIAL_ALARMS.len(), Alarm::FOCUS_TODO.len());
+        for alarm in Alarm::FOCUS_TODO {
+            let asset = official_alarm_asset(alarm.id()).expect("official ringtone asset");
+            assert_eq!(asset.name, alarm.name());
+            assert_eq!(asset.desc, alarm.desc());
+            assert_eq!(&asset.bytes[..4], b"OggS", "{} is not an OGG file", alarm.id());
+            assert!(!asset.bytes.is_empty());
+        }
+        assert_eq!(OFFICIAL_CALMS.len(), Calm::FOCUS_TODO.len());
+        for calm in Calm::FOCUS_TODO {
+            let asset = official_calm_asset(calm.id()).expect("official calm asset");
+            assert_eq!(asset.name, calm.name());
+            assert_eq!(asset.desc, calm.desc());
+            assert_eq!(&asset.bytes[..4], b"OggS", "{} is not an OGG file", calm.id());
+            assert!(!asset.bytes.is_empty());
+        }
+        // No orphan assets and no overlap with the classic ids.
+        let mut ids: Vec<&str> = OFFICIAL_ALARMS.iter().map(|a| a.id).collect();
+        ids.extend(OFFICIAL_CALMS.iter().map(|c| c.id));
+        ids.extend(Alarm::CLASSIC.iter().map(|a| a.id()));
+        ids.extend(Calm::CLASSIC.iter().map(|c| c.id()));
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "every built-in id must be unique");
     }
 
     #[test]
     fn alarms_are_finite_and_normalised() {
-        let mut lengths = Vec::new();
         for a in Alarm::ALL {
             let s = a.samples();
-            assert!(s.len() > SAMPLE_RATE as usize, "{} is too short", a.name());
+            assert!(s.len() > (0.45 * SR) as usize, "{} is too short", a.name());
+            assert!(
+                s.len() <= (9.0 * SR) as usize,
+                "{} is too long: {:.2} s",
+                a.name(),
+                s.len() as f32 / SR
+            );
             assert!(s.iter().all(|v| v.is_finite()), "{} has non-finite samples", a.name());
             let peak = s.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
             // Bell-like tones are peak-normalised; the nearly continuous Digital
-            // Beep is RMS-normalised instead, so it peaks a little lower.
+            // Beep is RMS-normalised instead, so it peaks a little lower. The
+            // official ringtones are peak-normalised to 0.82.
             assert!((0.3..=0.9).contains(&peak), "{} peak {peak}", a.name());
             let rms = (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt();
-            assert!(rms >= 0.08, "{} rms {rms}", a.name());
+            assert!(rms >= 0.03, "{} rms {rms}", a.name());
             // Edges must be silent so playback never clicks.
             assert!(s[0].abs() < 1e-4 && s[s.len() - 1].abs() < 1e-4, "{} edge click", a.name());
-            lengths.push(s.len());
         }
-        assert!(
-            lengths.iter().all(|&n| n >= (1.4 * SR) as usize && n <= (4.6 * SR) as usize),
-            "ringtone lengths out of range: {lengths:?}"
-        );
+        // The classics keep their original 1.4 - 4.6 s range.
+        for a in Alarm::CLASSIC {
+            let n = a.samples().len();
+            assert!(n >= (1.4 * SR) as usize && n <= (4.6 * SR) as usize, "{} length {n}", a.name());
+        }
     }
 
     #[test]
@@ -1217,28 +1611,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn assert_calm_sane(c: Calm) {
+        let s = c.samples();
+        assert!(s.len() > 5 * SAMPLE_RATE as usize, "{} is too short", c.name());
+        assert!(s.iter().all(|v| v.is_finite()), "{} has non-finite samples", c.name());
+        let peak = s.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        let rms = (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt();
+        assert!(peak <= 0.85, "{} peak {peak}", c.name());
+        assert!((0.04..=0.16).contains(&rms), "{} rms {rms}", c.name());
+        // The jump across the loop point should look like any other step.
+        let mid = s.len() / 2;
+        let mean_step = (mid..mid + 20_000)
+            .map(|i| (s[i + 1] - s[i]).abs())
+            .sum::<f32>()
+            / 20_000.0;
+        let seam = (s[0] - s[s.len() - 1]).abs();
+        assert!(
+            seam <= mean_step * 10.0 + 1e-3,
+            "{} seam jump {seam} vs mean step {mean_step}",
+            c.name()
+        );
+    }
+
     #[test]
     fn calm_loops_are_sane_and_seamless() {
-        for c in Calm::ALL {
-            let s = c.samples();
-            assert!(s.len() > 5 * SAMPLE_RATE as usize, "{} is too short", c.name());
-            assert!(s.iter().all(|v| v.is_finite()), "{} has non-finite samples", c.name());
-            let peak = s.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-            let rms = (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt();
-            assert!(peak <= 0.85, "{} peak {peak}", c.name());
-            assert!((0.04..=0.16).contains(&rms), "{} rms {rms}", c.name());
-            // The jump across the loop point should look like any other step.
-            let mid = s.len() / 2;
-            let mean_step = (mid..mid + 20_000)
-                .map(|i| (s[i + 1] - s[i]).abs())
-                .sum::<f32>()
-                / 20_000.0;
-            let seam = (s[0] - s[s.len() - 1]).abs();
-            assert!(
-                seam <= mean_step * 10.0 + 1e-3,
-                "{} seam jump {seam} vs mean step {mean_step}",
-                c.name()
-            );
+        for c in Calm::CLASSIC {
+            assert_calm_sane(c);
+        }
+    }
+
+    /// The two shortest official loops keep the fast test suite quick; every
+    /// official loop is exercised by the ignored test below.
+    #[test]
+    fn official_short_calm_loops_are_sane_and_seamless() {
+        for c in [Calm::FtTicking, Calm::FtMetronome] {
+            assert_calm_sane(c);
+        }
+        // Re-requesting is served from the cache.
+        assert!(Arc::ptr_eq(&Calm::FtTicking.samples(), &Calm::FtTicking.samples()));
+    }
+
+    #[test]
+    #[ignore = "decodes all official Focus To-Do calm loops (about 27 minutes of audio)"]
+    fn official_calm_loops_all_decode_and_loop_cleanly() {
+        for c in Calm::FOCUS_TODO {
+            assert_calm_sane(c);
+        }
+        for a in Alarm::FOCUS_TODO {
+            let s = a.samples();
+            let n = s.len() as f32 / SR;
+            assert!(n > 0.45 && n < 9.0, "{} length {n}", a.name());
         }
     }
 }

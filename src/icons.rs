@@ -33,6 +33,8 @@ pub enum Icon {
     Pencil,
     Download,
     Close,
+    Chat,
+    Expand,
 }
 
 fn pt(rect: Rect, nx: f32, ny: f32) -> Pos2 {
@@ -344,20 +346,62 @@ pub fn draw(painter: &Painter, icon: Icon, rect: Rect, color: Color32, w: f32, c
             line(painter, pt(rect, 0.22, 0.22), pt(rect, 0.78, 0.78), st);
             line(painter, pt(rect, 0.78, 0.22), pt(rect, 0.22, 0.78), st);
         }
+        Icon::Chat => {
+            // Speech bubble with a small tail and three typing dots.
+            let bubble = Rect::from_min_max(pt(rect, 0.08, 0.14), pt(rect, 0.92, 0.70));
+            painter.rect_stroke(
+                bubble,
+                CornerRadius::same((s * 0.20) as u8),
+                st,
+                eframe::egui::StrokeKind::Inside,
+            );
+            polyline(
+                painter,
+                vec![pt(rect, 0.30, 0.70), pt(rect, 0.24, 0.90), pt(rect, 0.50, 0.70)],
+                st,
+            );
+            for nx in [0.32_f32, 0.50, 0.68] {
+                painter.circle_filled(pt(rect, nx, 0.42), s * 0.06, color);
+            }
+        }
+        Icon::Expand => {
+            // Four corner brackets pointing outwards (fullscreen).
+            let arm = s * 0.24;
+            for (nx, ny, sx, sy) in [
+                (0.13_f32, 0.13_f32, 1.0_f32, 1.0_f32),
+                (0.87, 0.13, -1.0, 1.0),
+                (0.13, 0.87, 1.0, -1.0),
+                (0.87, 0.87, -1.0, -1.0),
+            ] {
+                let c = pt(rect, nx, ny);
+                line(painter, c, pos2(c.x + sx * arm, c.y), st);
+                line(painter, c, pos2(c.x, c.y + sy * arm), st);
+            }
+        }
     }
 }
 
 /// Cute tomato mark used as the app logo and for pomodoro pips.
 pub fn draw_tomato(painter: &Painter, center: Pos2, r: f32) {
-    let body = Color32::from_rgb(0xF2, 0x59, 0x4D);
-    let leaf = Color32::from_rgb(0x2F, 0xA8, 0x5F);
-    let stem = Color32::from_rgb(0x1F, 0x86, 0x4B);
+    draw_tomato_alpha(painter, center, r, 1.0);
+}
+
+/// Tomato mark faded by `alpha` (0..=1), used while the fullscreen overlay
+/// fades in and out.
+pub fn draw_tomato_alpha(painter: &Painter, center: Pos2, r: f32, alpha: f32) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    let fade = |c: Color32| {
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * alpha).round() as u8)
+    };
+    let body = fade(Color32::from_rgb(0xF2, 0x59, 0x4D));
+    let leaf = fade(Color32::from_rgb(0x2F, 0xA8, 0x5F));
+    let stem = fade(Color32::from_rgb(0x1F, 0x86, 0x4B));
 
     painter.circle_filled(center, r, body);
     painter.circle_filled(
         pos2(center.x - r * 0.36, center.y - r * 0.30),
         r * 0.20,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 64),
+        fade(Color32::from_rgba_unmultiplied(255, 255, 255, 64)),
     );
 
     let origin = pos2(center.x, center.y - r * 0.70);
